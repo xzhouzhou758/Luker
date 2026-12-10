@@ -1,6 +1,6 @@
 import { DOMPurify, Fuse } from '../../../lib.js';
 
-import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, main_api, online_status, saveSettings, saveSettingsDebounced } from '../../../script.js';
+import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, getRequestHeaders, main_api, online_status, saveSettings, saveSettingsDebounced } from '../../../script.js';
 import { extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
@@ -14,7 +14,7 @@ import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommandScope } from '../../slash-commands/SlashCommandScope.js';
 import { collapseSpaces, getUniqueName, isFalseBoolean, isTrueBoolean, uuidv4, waitUntilCondition } from '../../utils.js';
 import { t, translate } from '../../i18n.js';
-import { getSecretLabelById, SECRET_KEYS, writeSecret } from '../../secrets.js';
+import { getSecretLabelById, readSecretState, secret_state, SECRET_KEYS, writeSecret } from '../../secrets.js';
 import { applyProxyProfileEntry, chat_completion_sources, getCurrentProxyProfileEntry, oai_settings, proxies, updateReverseProxyConflictWarning, whenChatCompletionModelListReady } from '../../openai.js';
 import { initActionableSingleSelect } from '../../select2-actionable-single.js';
 import { buildBulkDeleteConfirmBody } from '../../select2-multiselect.js';
@@ -28,6 +28,8 @@ import { clampRequestTimeout } from './request-timeout.js';
 import { normalizeNetworkProxyUrl } from './network-proxy.js';
 import { clampAutoContinueMaxAttempts } from './auto-continue-truncated.js';
 import { resolveChatSourceFromApiAlias, getChatCompletionConnectionProfiles } from './profile-resolver.js';
+import { isBuiltinPresetRef } from '../../lib/builtin-presets.js';
+import { compactProfile } from './embed-rerank-core.js';
 import {
     ALLOW_EMPTY,
     CC_COMMANDS,
@@ -42,6 +44,8 @@ import {
     deleteEmbeddingProfile,
     createRerankProfileStub,
     deleteRerankProfile,
+    getEmbeddingSourceDef,
+    getRerankSourceDef,
     listEmbeddingProfiles,
     listRerankProfiles,
     mountInlineProfileEditor,
@@ -68,6 +72,157 @@ const DEFAULT_SETTINGS = {
     auxiliaryProfile: '',
     auxiliaryPreset: '',
 };
+
+/**
+ * 惰性构建工作台快速新建 API 配置所支持的常见接口类型映射表（严格对齐原生 chat_completion_sources 与 SECRET_KEYS）。
+ */
+let _quickProviderSpecs = null;
+function getQuickProviderSpecs() {
+    if (!_quickProviderSpecs) {
+        _quickProviderSpecs = Object.freeze({
+            custom: Object.freeze({
+                api: chat_completion_sources.CUSTOM,
+                secretKey: SECRET_KEYS.CUSTOM,
+                urlField: 'api-url',
+                requireUrl: true,
+            }),
+            openai: Object.freeze({
+                api: chat_completion_sources.OPENAI,
+                secretKey: SECRET_KEYS.OPENAI,
+                urlField: 'base-url',
+                requireUrl: false,
+            }),
+            claude: Object.freeze({
+                api: chat_completion_sources.CLAUDE,
+                secretKey: SECRET_KEYS.CLAUDE,
+                urlField: 'base-url',
+                requireUrl: false,
+            }),
+            makersuite: Object.freeze({
+                api: chat_completion_sources.MAKERSUITE,
+                secretKey: SECRET_KEYS.MAKERSUITE,
+                urlField: 'base-url',
+                requireUrl: false,
+            }),
+            deepseek: Object.freeze({
+                api: chat_completion_sources.DEEPSEEK,
+                secretKey: SECRET_KEYS.DEEPSEEK,
+                urlField: 'base-url',
+                requireUrl: false,
+            }),
+            openrouter: Object.freeze({
+                api: chat_completion_sources.OPENROUTER,
+                secretKey: SECRET_KEYS.OPENROUTER,
+                urlField: 'base-url',
+                requireUrl: false,
+            }),
+        });
+    }
+    return _quickProviderSpecs;
+}
+
+const QUICK_PROVIDER_ALIASES = Object.freeze({
+    google: 'makersuite',
+    gemini: 'makersuite',
+    anthropic: 'claude',
+    oai: 'openai',
+});
+
+/**
+ * 解析快速新建 CC API 的 provider 规格。
+ * @param {unknown} provider
+ */
+function resolveQuickProviderSpec(provider) {
+    const raw = String(provider ?? '').trim().toLowerCase();
+    const canonical = QUICK_PROVIDER_ALIASES[raw] || raw;
+    return getQuickProviderSpecs()[canonical] || null;
+}
+
+/**
+ * 解析快速新建向量嵌入（embed）配置的 provider 规格（严格对齐 embed-rerank-core.js 真实 source schema）。
+ * @param {unknown} provider
+ */
+function resolveQuickEmbedSpec(provider) {
+    const raw = String(provider ?? '').trim().toLowerCase();
+    if (!raw) return null;
+    if (raw === 'custom') {
+        // Luker 原生嵌入架构通过 source='openai' + api-url + proxy-password 承载 OpenAI 兼容中转站
+        return {
+            source: 'openai',
+            probeSource: 'custom',
+            requireUrl: true,
+            secretKey: SECRET_KEYS.OPENAI,
+            defaultUrl: '',
+            defaultModel: '',
+        };
+    }
+    const aliases = {
+        makersuite: 'palm',
+        google: 'palm',
+        gemini: 'palm',
+        mistralai: 'mistral',
+        oai: 'openai',
+    };
+    const canonical = aliases[raw] || raw;
+    const def = getEmbeddingSourceDef(canonical);
+    if (!def) return null;
+    return {
+        source: def.id,
+        probeSource: def.id,
+        requireUrl: Boolean(def.needsUrl && !def.urlOptional),
+        secretKey: def.secretKey || null,
+        defaultUrl: '',
+        defaultModel: String(def.defaultModel || ''),
+    };
+}
+
+/**
+ * 解析快速新建重排（rerank）配置的 provider 规格（严格对齐 embed-rerank-core.js 真实 source schema）。
+ * @param {unknown} provider
+ */
+function resolveQuickRerankSpec(provider) {
+    const raw = String(provider ?? '').trim().toLowerCase();
+    if (!raw) return null;
+    if (raw === 'siliconflow') {
+        return {
+            source: 'custom',
+            probeSource: 'siliconflow',
+            requireUrl: false,
+            secretKey: null,
+            defaultUrl: 'https://api.siliconflow.cn/v1',
+            defaultModel: '',
+        };
+    }
+    const aliases = {
+        openai: 'custom',
+        oai: 'custom',
+    };
+    const canonical = aliases[raw] || raw;
+    const def = getRerankSourceDef(canonical);
+    if (!def) return null;
+    return {
+        source: def.id,
+        probeSource: def.id,
+        requireUrl: Boolean(def.needsUrl && !def.urlOptional),
+        secretKey: def.secretKey || null,
+        defaultUrl: '',
+        defaultModel: String(def.defaultModel || ''),
+    };
+}
+
+/**
+ * 校验 http/https 接口地址格式。
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isValidHttpUrl(value) {
+    try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
 
 /**
  * 序列化对外暴露的连接配置摘要（覆盖 cc / embed / rerank，绝不暴露明文 API Key、proxy-password 或 secret-id）。
@@ -104,7 +259,55 @@ function serializePublicProfile(profile, settings = extension_settings.connectio
 }
 
 /**
- * 通知工作台刷新视图（用于顶栏插头与工作台连接状态双向实时同步）。
+ * 读取指定密钥槽位当前处于 active 状态的 secret id（用于非主聊天写入新密钥后防串 Key 恢复）。
+ * @param {string} secretKey
+ * @returns {string}
+ */
+function getActiveSecretIdForKey(secretKey) {
+    const entries = secret_state?.[secretKey];
+    if (!Array.isArray(entries)) {
+        return '';
+    }
+    const active = entries.find((entry) => entry && entry.active && entry.id);
+    return active ? String(active.id) : '';
+}
+
+/**
+ * 静默将服务端指定密钥槽位的 active 指针恢复回原 secret id，
+ * 直接调用 /api/secrets/rotate 并校验 readSecretState() 刷新结果，避免触发 $('#main_api').trigger('change') 重连抖动。
+ * @param {string} secretKey
+ * @param {string} secretId
+ * @returns {Promise<boolean>}
+ */
+async function restoreActiveSecretSilently(secretKey, secretId) {
+    if (!secretKey || !secretId) {
+        return false;
+    }
+    try {
+        const response = await fetch('/api/secrets/rotate', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ key: secretKey, id: secretId }),
+        });
+        if (!response.ok) {
+            console.warn(`[connection-manager] Failed to restore active secret (${secretKey}): HTTP ${response.status}`);
+            return false;
+        }
+        const refreshed = await readSecretState();
+        if (!refreshed) {
+            console.warn(`[connection-manager] Failed to refresh secret state after rotating (${secretKey})`);
+            return false;
+        }
+        await eventSource.emit(event_types.SECRET_ROTATED, secretKey);
+        return true;
+    } catch (error) {
+        console.warn(`[connection-manager] Failed to restore active secret (${secretKey}):`, error);
+        return false;
+    }
+}
+
+/**
+ * 通知工作台刷新视图（用于顶栏插头与工作台 API 设置双向实时同步）。
  */
 function notifyWorkbench() {
     try {
@@ -2492,25 +2695,528 @@ export async function init() {
     refreshEmbedSelect();
     refreshRerankSelect();
 
-    // ---- 面向工作台与扩展的只读状态查询与顶栏抽屉唤起公开 API ----
+    // ---- 面向工作台「API 设置」的公开扩展 API（与原版顶栏插头 100% 双向同步） ----
+    /**
+     * 按 mode 列出连接配置摘要：不传 mode 默认保持返回 cc（向后兼容），支持 'cc' | 'embed' | 'rerank' | 'all'。
+     * @param {{ mode?: 'cc' | 'embed' | 'rerank' | 'all' }} [options]
+     */
+    function listProfiles({ mode = 'cc' } = {}) {
+        const cm = extension_settings.connectionManager || DEFAULT_SETTINGS;
+        const normalizedMode = String(mode || 'cc').trim().toLowerCase();
+        const sortByName = (a, b) => String(a?.name || '').localeCompare(String(b?.name || ''));
+
+        if (normalizedMode === EMBEDDING_MODE_NAME) {
+            return listEmbeddingProfiles()
+                .filter((p) => String(p?.name || '').trim())
+                .sort(sortByName)
+                .map((profile) => serializePublicProfile(profile, cm));
+        }
+        if (normalizedMode === RERANK_MODE_NAME) {
+            return listRerankProfiles()
+                .filter((p) => String(p?.name || '').trim())
+                .sort(sortByName)
+                .map((profile) => serializePublicProfile(profile, cm));
+        }
+        if (normalizedMode === 'all') {
+            return [
+                ...getChatCompletionConnectionProfiles(),
+                ...listEmbeddingProfiles().filter((p) => String(p?.name || '').trim()),
+                ...listRerankProfiles().filter((p) => String(p?.name || '').trim()),
+            ]
+                .sort(sortByName)
+                .map((profile) => serializePublicProfile(profile, cm));
+        }
+        return getChatCompletionConnectionProfiles()
+            .map((profile) => serializePublicProfile(profile, cm));
+    }
+
     function getState() {
         const cm = extension_settings.connectionManager || DEFAULT_SETTINGS;
-        const sortByName = (a, b) => String(a?.name || '').localeCompare(String(b?.name || ''));
         return {
             selectedProfileId: String(cm.selectedProfile || ''),
             auxiliaryProfile: String(cm.auxiliaryProfile || '').trim(),
             auxiliaryPreset: String(cm.auxiliaryPreset || '').trim(),
-            profiles: getChatCompletionConnectionProfiles()
-                .map((profile) => serializePublicProfile(profile, cm)),
-            embedProfiles: listEmbeddingProfiles()
-                .filter((p) => String(p?.name || '').trim())
-                .sort(sortByName)
-                .map((profile) => serializePublicProfile(profile, cm)),
-            rerankProfiles: listRerankProfiles()
-                .filter((p) => String(p?.name || '').trim())
-                .sort(sortByName)
-                .map((profile) => serializePublicProfile(profile, cm)),
+            profiles: listProfiles({ mode: 'cc' }),
+            embedProfiles: listProfiles({ mode: EMBEDDING_MODE_NAME }),
+            rerankProfiles: listProfiles({ mode: RERANK_MODE_NAME }),
         };
+    }
+
+    /**
+     * 切换顶栏插头当前主聊天连接（传空串或 <None> 清空绑定）。
+     * @param {string} [profileIdOrName]
+     */
+    async function selectMainProfile(profileIdOrName = '') {
+        const target = String(profileIdOrName ?? '').trim();
+        if (!target || target === NONE) {
+            await applySelectedMainProfile('', { syncSelect: true });
+            return { ok: true, profile: null };
+        }
+
+        const cm = extension_settings.connectionManager;
+        const candidates = (Array.isArray(cm?.profiles) ? cm.profiles : []).filter((p) => {
+            const mode = resolveProfileMode(p);
+            return mode === 'cc' || mode === 'tc';
+        });
+        const matched = candidates.find((p) => p.id === target)
+            || candidates.find((p) => String(p.name || '').trim() === target)
+            || null;
+        if (!matched) {
+            return { ok: false, error: t`Profile not found.` };
+        }
+
+        try {
+            const applied = await applySelectedMainProfile(matched.id, { syncSelect: true, throwOnError: true });
+            if (!applied) {
+                return { ok: false, error: t`Failed to apply profile.` };
+            }
+            return { ok: true, profile: serializePublicProfile(applied, cm) };
+        } catch (error) {
+            console.warn('[connection-manager] selectMainProfile failed:', error);
+            return { ok: false, error: t`Failed to apply profile.` };
+        }
+    }
+
+    /**
+     * 更新全局后台辅助模型与/或后台预设覆写，落盘并通知工作台与所有监听方。
+     * @param {{ profileName?: string, presetName?: string }} [options]
+     */
+    async function setAuxiliaryConfig(options = {}) {
+        const cm = extension_settings.connectionManager;
+        if (options && Object.hasOwn(options, 'profileName') && options.profileName !== undefined) {
+            cm.auxiliaryProfile = String(options.profileName ?? '').trim();
+        }
+        if (options && Object.hasOwn(options, 'presetName') && options.presetName !== undefined) {
+            const rawPreset = String(options.presetName ?? '').trim();
+            cm.auxiliaryPreset = isBuiltinPresetRef(rawPreset) ? '' : rawPreset;
+        }
+        saveSettingsDebounced();
+        await eventSource.emit(event_types.SETTINGS_UPDATED);
+        notifyWorkbench();
+        return {
+            ok: true,
+            auxiliaryProfile: cm.auxiliaryProfile,
+            auxiliaryPreset: cm.auxiliaryPreset,
+        };
+    }
+
+    /**
+     * 经服务端安全代理探测远端模型列表（支持未保存的草稿参数与已保存的 profileId，绝不落盘临时密钥）。
+     * @param {{ mode?: 'cc' | 'embed' | 'rerank', provider?: string, apiUrl?: string, apiKey?: string, profileId?: string }} [input]
+     * @returns {Promise<{ ok: true, models: string[] } | { ok: false, error: string }>}
+     */
+    async function fetchModels(input = {}) {
+        const cm = extension_settings.connectionManager;
+        const targetProfileId = String(input?.profileId ?? '').trim();
+
+        let resolvedMode = String(input?.mode || 'cc').trim().toLowerCase();
+        if (resolvedMode !== EMBEDDING_MODE_NAME && resolvedMode !== RERANK_MODE_NAME) {
+            resolvedMode = 'cc';
+        }
+        let resolvedProvider = String(input?.provider ?? '').trim();
+        let resolvedUrl = String(input?.apiUrl ?? '').trim();
+        let resolvedKey = String(input?.apiKey ?? '').trim();
+        let resolvedSecretId = '';
+        let networkProxy = '';
+        let siliconflowEndpoint = '';
+
+        if (targetProfileId) {
+            const existing = (Array.isArray(cm?.profiles) ? cm.profiles : [])
+                .find((p) => p?.id === targetProfileId)
+                || (Array.isArray(cm?.profiles) ? cm.profiles : [])
+                    .find((p) => String(p?.name || '').trim() === targetProfileId)
+                || null;
+            if (!existing) {
+                return { ok: false, error: t`Profile not found.` };
+            }
+            const existingMode = resolveProfileMode(existing);
+            resolvedMode = existingMode === EMBEDDING_MODE_NAME || existingMode === RERANK_MODE_NAME ? existingMode : 'cc';
+            resolvedProvider = String(existing.api || existing.source || '').trim();
+            resolvedUrl = String(existing['api-url'] || existing['base-url'] || '').trim();
+            if (!resolvedKey) {
+                resolvedKey = String(existing['proxy-password'] || '').trim();
+            }
+            resolvedSecretId = String(existing['secret-id'] || '').trim();
+            networkProxy = String(existing['network-proxy'] || '').trim();
+            siliconflowEndpoint = String(existing['siliconflow-endpoint'] || '').trim();
+        }
+
+        if (!resolvedProvider) {
+            return { ok: false, error: t`Please select a provider first.` };
+        }
+
+        let probeSource = '';
+        let requireUrl = false;
+        let requireKeyIfNoUrl = false;
+
+        if (resolvedMode === EMBEDDING_MODE_NAME) {
+            const spec = resolveQuickEmbedSpec(resolvedProvider);
+            if (!spec) {
+                return { ok: false, error: t`Unsupported provider: ${resolvedProvider}` };
+            }
+            if (spec.source === 'transformers' || spec.source === 'webllm' || spec.source === 'koboldcpp' || spec.source === 'nomicai' || spec.source === 'workers_ai' || spec.source === 'vertexai') {
+                return { ok: false, error: t`Model list is not supported for this provider.` };
+            }
+            probeSource = spec.probeSource;
+            requireUrl = spec.requireUrl;
+            requireKeyIfNoUrl = Boolean(spec.secretKey);
+        } else if (resolvedMode === RERANK_MODE_NAME) {
+            const spec = resolveQuickRerankSpec(resolvedProvider);
+            if (!spec) {
+                return { ok: false, error: t`Unsupported provider: ${resolvedProvider}` };
+            }
+            probeSource = spec.probeSource;
+            if (!resolvedUrl && spec.defaultUrl) {
+                resolvedUrl = spec.defaultUrl;
+            }
+            requireUrl = spec.requireUrl;
+            requireKeyIfNoUrl = Boolean(spec.secretKey);
+        } else {
+            const spec = resolveQuickProviderSpec(resolvedProvider);
+            if (spec) {
+                probeSource = spec.api;
+                requireUrl = spec.requireUrl;
+                requireKeyIfNoUrl = spec.api !== chat_completion_sources.CUSTOM;
+            } else {
+                // 兼容已保存的其他 CC 厂商配置探测
+                probeSource = resolveChatSourceFromApiAlias(resolvedProvider, resolvedProvider.toLowerCase());
+                requireUrl = probeSource === chat_completion_sources.CUSTOM;
+                requireKeyIfNoUrl = probeSource !== chat_completion_sources.CUSTOM;
+            }
+        }
+
+        if (requireUrl && !resolvedUrl) {
+            return { ok: false, error: t`API URL is required for this provider.` };
+        }
+        if (resolvedUrl && !isValidHttpUrl(resolvedUrl)) {
+            return { ok: false, error: t`Invalid API URL. Please include http:// or https://.` };
+        }
+        if (requireKeyIfNoUrl && !resolvedUrl && !resolvedKey && !resolvedSecretId && !targetProfileId) {
+            return { ok: false, error: t`API key is required to fetch models.` };
+        }
+
+        try {
+            const resp = await fetch('/api/backends/chat-completions/probe-models', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({
+                    mode: resolvedMode,
+                    chat_completion_source: probeSource,
+                    custom_url: resolvedUrl,
+                    api_key: resolvedKey,
+                    secret_id: resolvedSecretId,
+                    allow_saved_secret: Boolean(targetProfileId),
+                    ...(networkProxy ? { network_proxy: networkProxy } : {}),
+                    ...(siliconflowEndpoint ? { siliconflow_endpoint: siliconflowEndpoint } : {}),
+                }),
+            });
+
+            let data = null;
+            try {
+                data = await resp.json();
+            } catch {
+                data = null;
+            }
+
+            if (!resp.ok || data?.error) {
+                const status = Number(data?.status || resp.status || 0);
+                if (status === 401 || status === 403) {
+                    return { ok: false, error: t`Authentication failed. Please check your API key.` };
+                }
+                if (status === 404) {
+                    return { ok: false, error: t`Models endpoint not found (404). Please check your API URL.` };
+                }
+                if (status === 504) {
+                    return { ok: false, error: t`Fetching models timed out. Please check your network or API URL.` };
+                }
+                if (status === 400 && String(data?.message || '').toLowerCase().includes('api key')) {
+                    return { ok: false, error: t`API key is required to fetch models.` };
+                }
+                if (status === 400 && String(data?.message || '').toLowerCase().includes('not supported')) {
+                    return { ok: false, error: t`Model list is not supported for this provider.` };
+                }
+                return { ok: false, error: t`Failed to fetch models (HTTP ${status || 'ERR'}).` };
+            }
+
+            const models = Array.isArray(data?.models)
+                ? data.models.map((item) => String(item || '').trim()).filter(Boolean)
+                : [];
+            return { ok: true, models };
+        } catch (error) {
+            console.warn('[connection-manager] fetchModels request failed:', error);
+            return { ok: false, error: t`Network error while fetching models.` };
+        }
+    }
+
+    /**
+     * 快速新建连接配置（支持 cc 对话 / embed 向量嵌入 / rerank 重排），安全写入密钥并双向同步顶栏插头。
+     * @param {{ mode?: 'cc' | 'embed' | 'rerank', name?: string, provider?: string, apiUrl?: string, apiKey?: string, model?: string, assignTo?: 'main' | 'auxiliary' | 'both' | 'none' }} [input]
+     */
+    async function createQuickProfile(input = {}) {
+        const cm = extension_settings.connectionManager;
+        const rawName = DOMPurify.sanitize(String(input?.name ?? '')).trim();
+        if (!rawName) {
+            return { ok: false, error: t`Name cannot be empty.` };
+        }
+        if (rawName === NONE || cm.profiles.some((p) => String(p?.name || '').trim() === rawName)) {
+            return { ok: false, error: t`A profile with the same name already exists.` };
+        }
+
+        const rawMode = String(input?.mode || 'cc').trim().toLowerCase();
+        const targetMode = rawMode === EMBEDDING_MODE_NAME || rawMode === RERANK_MODE_NAME ? rawMode : 'cc';
+        const rawProvider = String(input?.provider ?? '').trim();
+        const trimmedUrl = String(input?.apiUrl ?? '').trim();
+        const trimmedModel = String(input?.model ?? '').trim();
+        const trimmedKey = String(input?.apiKey ?? '').trim();
+
+        // ---- embed / rerank 配置：严格按原版 embed-rerank-core.js + src/vectors/* 契约入库 ----
+        if (targetMode === EMBEDDING_MODE_NAME || targetMode === RERANK_MODE_NAME) {
+            const spec = targetMode === EMBEDDING_MODE_NAME
+                ? resolveQuickEmbedSpec(rawProvider)
+                : resolveQuickRerankSpec(rawProvider);
+            if (!spec) {
+                const providerLabel = rawProvider || '(empty)';
+                return { ok: false, error: t`Unsupported provider: ${providerLabel}` };
+            }
+
+            const effectiveUrl = trimmedUrl || spec.defaultUrl || '';
+            if (spec.requireUrl && !effectiveUrl) {
+                return { ok: false, error: t`API URL is required for this provider.` };
+            }
+            if (effectiveUrl && !isValidHttpUrl(effectiveUrl)) {
+                return { ok: false, error: t`Invalid API URL. Please include http:// or https://.` };
+            }
+
+            const effectiveModel = trimmedModel || spec.defaultModel || '';
+            /** @type {Record<string, any>} */
+            const profile = {
+                id: uuidv4(),
+                mode: targetMode,
+                name: rawName,
+                source: spec.source,
+            };
+            if (effectiveModel) {
+                profile.model = effectiveModel;
+            }
+
+            if (effectiveUrl) {
+                // Luker 向量/重排后端约定：指定 api-url（reverse_proxy）时使用 proxy-password 鉴权
+                profile['api-url'] = effectiveUrl;
+                if (trimmedKey) {
+                    profile['proxy-password'] = trimmedKey;
+                }
+            } else if (trimmedKey && spec.secretKey) {
+                // 官方默认端点写入服务端密钥库，并静默恢复原 active secret，绝不串主聊天 Key
+                const prevActiveSecretId = getActiveSecretIdForKey(spec.secretKey);
+                let secretId = '';
+                try {
+                    const writtenId = await writeSecret(spec.secretKey, trimmedKey, rawName, { allowEmpty: false });
+                    if (!writtenId) {
+                        return { ok: false, error: t`Failed to store API key in server secret store.` };
+                    }
+                    secretId = String(writtenId);
+                } catch (error) {
+                    console.warn('[connection-manager] createQuickProfile writeSecret failed:', error);
+                    return { ok: false, error: t`Failed to store API key in server secret store.` };
+                }
+                let secretRestored = true;
+                if (prevActiveSecretId && prevActiveSecretId !== secretId) {
+                    secretRestored = await restoreActiveSecretSilently(spec.secretKey, prevActiveSecretId);
+                }
+                profile['secret-id'] = secretId;
+                if (!secretRestored) {
+                    compactProfile(profile, targetMode);
+                    cm.profiles.push(/** @type {ConnectionProfile} */ (profile));
+                    saveSettingsDebounced();
+                    if (targetMode === EMBEDDING_MODE_NAME && embedSelect) {
+                        renderProfileSelect(embedSelect, EMBEDDING_MODE_NAME, editingEmbedId);
+                    } else if (targetMode === RERANK_MODE_NAME && rerankSelect) {
+                        renderProfileSelect(rerankSelect, RERANK_MODE_NAME, editingRerankId);
+                    }
+                    await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
+                    notifyWorkbench();
+                    const errMsg = t`Saved connection, but failed to restore the previous active API key for main chat. Please verify your main chat connection.`;
+                    toastr.error(errMsg);
+                    return { ok: false, error: errMsg, profile: serializePublicProfile(profile, cm) };
+                }
+            }
+
+            compactProfile(profile, targetMode);
+            cm.profiles.push(/** @type {ConnectionProfile} */ (profile));
+            saveSettingsDebounced();
+            if (targetMode === EMBEDDING_MODE_NAME && embedSelect) {
+                renderProfileSelect(embedSelect, EMBEDDING_MODE_NAME, editingEmbedId);
+            } else if (targetMode === RERANK_MODE_NAME && rerankSelect) {
+                renderProfileSelect(rerankSelect, RERANK_MODE_NAME, editingRerankId);
+            }
+            await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
+            notifyWorkbench();
+            return { ok: true, profile: serializePublicProfile(profile, cm) };
+        }
+
+        // ---- cc（Chat Completion）配置 ----
+        const spec = resolveQuickProviderSpec(rawProvider);
+        if (!spec) {
+            const providerLabel = rawProvider || '(empty)';
+            return { ok: false, error: t`Unsupported provider: ${providerLabel}` };
+        }
+
+        if (spec.requireUrl && !trimmedUrl) {
+            return { ok: false, error: t`API URL is required for OpenAI-compatible provider.` };
+        }
+        if (trimmedUrl && !isValidHttpUrl(trimmedUrl)) {
+            return { ok: false, error: t`Invalid API URL. Please include http:// or https://.` };
+        }
+
+        const assign = String(input?.assignTo ?? 'none').trim().toLowerCase();
+        const shouldPreserveActiveSecret = assign !== 'main' && assign !== 'both';
+        let secretId = '';
+        let secretRestored = true;
+        if (trimmedKey) {
+            // 服务端 writeSecret 会把新密钥设为当前槽位 active；若本次并非设为主聊天（仅后台/备用），
+            // 必须先记下原 active secret id 并在写入后静默恢复，防止同类型多中转站串 Key 导致主聊天 401。
+            const prevActiveSecretId = shouldPreserveActiveSecret
+                ? getActiveSecretIdForKey(spec.secretKey)
+                : '';
+            try {
+                const writtenId = await writeSecret(spec.secretKey, trimmedKey, rawName, { allowEmpty: false });
+                if (!writtenId) {
+                    return { ok: false, error: t`Failed to store API key in server secret store.` };
+                }
+                secretId = String(writtenId);
+            } catch (error) {
+                console.warn('[connection-manager] createQuickProfile writeSecret failed:', error);
+                return { ok: false, error: t`Failed to store API key in server secret store.` };
+            }
+            if (shouldPreserveActiveSecret && prevActiveSecretId && prevActiveSecretId !== secretId) {
+                secretRestored = await restoreActiveSecretSilently(spec.secretKey, prevActiveSecretId);
+            }
+        }
+
+        /** @type {ConnectionProfile} */
+        const profile = {
+            id: uuidv4(),
+            mode: 'cc',
+            name: rawName,
+            api: spec.api,
+            'custom-models': (spec.api === chat_completion_sources.CUSTOM && trimmedModel)
+                ? JSON.stringify([trimmedModel])
+                : '[]',
+            exclude: [],
+        };
+        if (trimmedModel) {
+            profile.model = trimmedModel;
+        }
+        if (trimmedUrl) {
+            profile[spec.urlField] = trimmedUrl;
+        }
+        if (secretId) {
+            profile['secret-id'] = secretId;
+        }
+        normalizeConnectionProfile(profile);
+
+        cm.profiles.push(profile);
+        saveSettingsDebounced();
+        renderConnectionProfiles(profiles);
+        await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
+
+        if (assign === 'auxiliary' || assign === 'both') {
+            await setAuxiliaryConfig({ profileName: profile.name });
+        }
+        if (!secretRestored) {
+            const errMsg = t`Saved connection, but failed to restore the previous active API key for main chat. Please verify your main chat connection.`;
+            toastr.error(errMsg);
+            notifyWorkbench();
+            return { ok: false, error: errMsg, profile: serializePublicProfile(profile, cm) };
+        }
+        if (assign === 'main' || assign === 'both') {
+            const switched = await selectMainProfile(profile.id);
+            if (!switched.ok) {
+                const errMsg = switched.error || t`Failed to apply profile.`;
+                console.warn('[connection-manager] createQuickProfile created profile but failed to activate as main:', errMsg);
+                toastr.error(errMsg);
+                notifyWorkbench();
+                return { ok: false, error: errMsg, profile: serializePublicProfile(profile, cm) };
+            }
+        } else if (assign !== 'auxiliary') {
+            notifyWorkbench();
+        }
+
+        return { ok: true, profile: serializePublicProfile(profile, cm) };
+    }
+
+    /**
+     * 删除指定 ID 的连接配置（支持 cc / tc / embed / rerank），若命中当前主聊天或后台模型则同步清零，并刷新插头与工作台。
+     * @param {string} profileId
+     * @param {{ confirm?: boolean }} [options]
+     */
+    async function deleteProfile(profileId, { confirm = false } = {}) {
+        const targetId = String(profileId ?? '').trim();
+        if (!targetId) {
+            return { ok: false, error: t`Profile ID is required.` };
+        }
+
+        const cm = extension_settings.connectionManager;
+        const initialProfile = cm.profiles.find((p) => p?.id === targetId);
+        if (!initialProfile) {
+            return { ok: false, error: t`Profile not found.` };
+        }
+
+        if (confirm) {
+            const approved = await Popup.show.confirm(t`Are you sure you want to delete the selected profile?`, initialProfile.name);
+            if (!approved) {
+                return { ok: false, cancelled: true };
+            }
+        }
+
+        const index = cm.profiles.findIndex((p) => p?.id === targetId);
+        if (index === -1) {
+            return { ok: false, error: t`Profile not found.` };
+        }
+        const profile = cm.profiles[index];
+
+        const removedMode = resolveProfileMode(profile);
+        const removedName = String(profile.name || '').trim();
+        const wasMain = cm.selectedProfile === targetId;
+        const wasAuxiliary = (removedMode === 'cc' || removedMode === 'tc')
+            && Boolean(removedName)
+            && cm.auxiliaryProfile === removedName;
+
+        cm.profiles.splice(index, 1);
+        if (wasMain) {
+            cm.selectedProfile = null;
+        }
+        if (wasAuxiliary) {
+            cm.auxiliaryProfile = '';
+        }
+        saveSettingsDebounced();
+
+        if (removedMode === EMBEDDING_MODE_NAME) {
+            if (editingEmbedId === targetId) {
+                editingEmbedId = '';
+            }
+            refreshEmbedSelect();
+        } else if (removedMode === RERANK_MODE_NAME) {
+            if (editingRerankId === targetId) {
+                editingRerankId = '';
+            }
+            refreshRerankSelect();
+        } else {
+            renderConnectionProfiles(profiles);
+            await renderDetailsContent(detailsContent);
+            toggleProfileSpecificButtons();
+        }
+
+        await eventSource.emit(event_types.CONNECTION_PROFILE_DELETED, profile);
+        if (wasMain) {
+            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
+        }
+        if (wasAuxiliary) {
+            await eventSource.emit(event_types.SETTINGS_UPDATED);
+        }
+        notifyWorkbench();
+
+        return { ok: true, id: profile.id, name: removedName, mode: removedMode, wasMain, wasAuxiliary };
     }
 
     /**
@@ -2537,7 +3243,13 @@ export async function init() {
     }
 
     getContext()?.registerExtensionApi?.(MODULE_NAME, {
+        listProfiles,
         getState,
+        selectMainProfile,
+        setAuxiliaryConfig,
+        fetchModels,
+        createQuickProfile,
+        deleteProfile,
         openPlugDrawer,
     });
 

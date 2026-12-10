@@ -16,29 +16,7 @@ import { buildPluginGroupedPresetModel, formatPluginPresetDisplayName } from '..
 import { createGroupedPresetSelect, isGroupedPresetSelectActive } from '../../../lens-shared/grouped-preset-select.js';
 import { openBuiltinPresetViewer, openPresetDerivation } from '../../../lens-shared/preset-examples.js';
 import { getRunDockPrefs, setRunDockPrefs, resetRunDockPosition, subscribeRunDockPrefs } from '../../../run-panel/index.js';
-
-const SECRET_PATTERNS = [
-    /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
-    /([?&](?:api[_-]?key|key|token|access[_-]?token|secret|auth)=)[^&\s"'<>]+/gi,
-    /((?:x-api-key|api[_-]?key|authorization|access[_-]?token|secret)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?[^\s"',;}{]+/gi,
-    /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
-    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g,
-    /\bAIza[0-9A-Za-z_-]{35}\b/g,
-    /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-    /\b(?:sk|tvly|pk|rk|ak|gsk|pplx|xai|fw|r8|hf|ghp|gho|ghu|ghs|ghr|glpat|key|api[_-]?key)[-_][A-Za-z0-9._-]{8,}/gi,
-    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-    /\b[a-f0-9]{40,}\b/gi,
-    /\b(?=[A-Za-z0-9]{32,}\b)(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{32,}\b/g,
-];
-
-function redactSecrets(text) {
-    let out = String(text ?? '');
-    out = out.replace(SECRET_PATTERNS[0], '$1***@');
-    out = out.replace(SECRET_PATTERNS[1], '$1***');
-    out = out.replace(SECRET_PATTERNS[2], '$1***');
-    for (const re of SECRET_PATTERNS.slice(3)) out = out.replace(re, '***');
-    return out;
-}
+import { redactSecrets } from '../model/connection-test.js';
 
 function fieldKey(key, node) {
     if (node instanceof Element) node.dataset.fieldKey = key;
@@ -410,10 +388,13 @@ export function createSettingsPage(app) {
             h('div', { class: 'wb-aux-card-body' },
                 h('div', { class: 'wb-aux-card-title', text: i18n('Global auxiliary model source') }),
                 h('div', { class: 'wb-aux-card-meta', text: `${connText} · ${presetText}` })),
-            typeof app.openConnectionManager === 'function'
+            typeof app.go === 'function'
                 ? h('div', { class: 'wb-aux-card-acts' },
-                    button(i18n('Open Connection Manager'), () => app.openConnectionManager(), { iconName: 'plug', className: 'is-sm' }))
-                : null);
+                    button(i18n('Manage in API Settings'), () => app.go('api'), { iconName: 'plug', className: 'is-sm' }))
+                : (typeof app.openConnectionManager === 'function'
+                    ? h('div', { class: 'wb-aux-card-acts' },
+                        button(i18n('Open Connection Manager'), () => app.openConnectionManager(), { iconName: 'plug', className: 'is-sm' }))
+                    : null));
     }
 
     function aiSection() {

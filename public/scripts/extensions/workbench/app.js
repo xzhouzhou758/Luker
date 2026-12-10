@@ -17,6 +17,7 @@ import { createHomePage } from './pages/home.js';
 import { createAskPage } from './pages/ask.js';
 import { createIteratePage } from './pages/iterate.js';
 import { createHistoryPage } from './pages/history.js';
+import { createApiSettingsPage } from './pages/api-settings.js';
 import { createSettingsPage } from './pages/settings.js';
 import { createPluginSettingsPage } from './pages/plugin-settings.js';
 
@@ -29,6 +30,8 @@ const CORE_PAGES = [
     { id: 'hist', label: () => i18n('Change history'), iconName: 'history' },
 ];
 
+// 侧栏宽 156px 放不下全称：侧栏显示缩写，悬停提示全称
+const API_PAGE = { id: 'api', label: () => i18n('API & Presets'), fullLabel: () => i18n('API & Feature Presets'), iconName: 'plug' };
 const FOOTER_PAGE = { id: 'settings', label: () => i18n('Settings'), iconName: 'gear' };
 const PLUGINS_PAGE = { id: 'plugins', label: () => i18n('Extensions'), fullLabel: () => i18n('Extension settings'), iconName: 'list' };
 
@@ -56,6 +59,7 @@ const DEFAULT_PAGE_FACTORIES = {
     ask: createAskPage,
     ai: createIteratePage,
     hist: createHistoryPage,
+    api: createApiSettingsPage,
     settings: createSettingsPage,
     plugins: createPluginSettingsPage,
 };
@@ -82,7 +86,7 @@ export function mountWorkbench({
     const activeSource = source || createLukerSource(registry);
     const prefs = loadPrefs();
     let theme = prefs.theme === 'light' || prefs.theme === 'dark' ? prefs.theme : detectTheme();
-    const isKnownCore = (id) => id === PLUGINS_PAGE.id || CORE_PAGES.some(p => p.id === id) || id === FOOTER_PAGE.id;
+    const isKnownCore = (id) => id === API_PAGE.id || id === PLUGINS_PAGE.id || CORE_PAGES.some(p => p.id === id) || id === FOOTER_PAGE.id;
     let lastAdvancedTab = prefs.page && isKnownCore(prefs.page) ? prefs.page : 'home';
     let activeTab = lastAdvancedTab;
     let snapshot = null;
@@ -317,6 +321,51 @@ export function mountWorkbench({
             win.collapse();
             return activeSource.openPlugDrawer?.() ?? activeSource.openConnectionManagerDrawer?.() ?? false;
         },
+        testSimpleConnections: () => activeSource.testSimpleConnections?.() ?? Promise.resolve(null),
+        getApiConnectionsState: () => activeSource.getApiConnectionsState?.() || {
+            available: false,
+            selectedProfileId: '',
+            auxiliaryProfile: '',
+            auxiliaryPreset: '',
+            profiles: [],
+            embedProfiles: [],
+            rerankProfiles: [],
+        },
+        fetchApiModels: (payload) => activeSource.fetchApiModels?.(payload),
+        selectMainApiProfile: (idOrName) => runGuardedWrite(
+            async () => activeSource.selectMainApiProfile?.(idOrName),
+            { ok: false, busy: true, error: i18n('Another change is in progress — please wait a moment') },
+        ),
+        setAuxiliaryApiConfig: (patch) => runGuardedWrite(
+            async () => activeSource.setAuxiliaryApiConfig?.(patch),
+            { ok: false, busy: true, error: i18n('Another change is in progress — please wait a moment') },
+        ),
+        createQuickApiProfile: (payload) => runGuardedWrite(
+            async () => activeSource.createQuickApiProfile?.(payload),
+            { ok: false, busy: true, error: i18n('Another change is in progress — please wait a moment') },
+        ),
+        deleteApiProfile: (id) => runGuardedWrite(
+            async () => activeSource.deleteApiProfile?.(id),
+            { ok: false, busy: true, error: i18n('Another change is in progress — please wait a moment') },
+        ),
+        readSplitAuxiliaryModels: () => activeSource.readSplitAuxiliaryModels?.() || {
+            splitEnabled: false,
+            hasAnyOverride: false,
+            overrideCount: 0,
+            presetOverrideCount: 0,
+            overrides: {},
+            presetOverrides: {},
+            slots: [],
+        },
+        setSplitAuxiliaryEnabled: (enabled) => activeSource.setSplitAuxiliaryEnabled?.(enabled) ?? false,
+        updateSplitAuxiliaryModel: (slot, val) => runGuardedWrite(
+            async () => (await activeSource.updateSplitAuxiliaryModel?.(slot, val)) ?? false,
+            false,
+        ),
+        updateSplitAuxiliaryPreset: (slot, val) => runGuardedWrite(
+            async () => (await activeSource.updateSplitAuxiliaryPreset?.(slot, val)) ?? false,
+            false,
+        ),
         workspaces: (opts = {}) => registry.getWorkspaces({ enabledOnly: true, ...opts }),
         iterateTargets: (opts = {}) => registry.getIterateTargets({ enabledOnly: true, ...opts }),
         askProviders: (opts = {}) => registry.getAskProviders({ enabledOnly: true, ...opts }),
@@ -406,6 +455,7 @@ export function mountWorkbench({
         ask: buildCorePage(CORE_PAGES[1]),
         ai: buildCorePage(CORE_PAGES[2]),
         hist: buildCorePage(CORE_PAGES[3]),
+        api: buildCorePage(API_PAGE),
         settings: buildCorePage(FOOTER_PAGE),
         plugins: buildCorePage(PLUGINS_PAGE),
     };
@@ -495,7 +545,7 @@ export function mountWorkbench({
             win.setFocusedActions(mode === 'simple' ? null : [expandBtn]);
             return;
         }
-        const coreDef = [...CORE_PAGES, PLUGINS_PAGE, FOOTER_PAGE].find(p => p.id === activeTab);
+        const coreDef = [...CORE_PAGES, API_PAGE, PLUGINS_PAGE, FOOTER_PAGE].find(p => p.id === activeTab);
         win.setTitle(coreDef ? (coreDef.fullLabel ? coreDef.fullLabel() : coreDef.label()) : i18n('Workbench'));
         win.setFocusedActions(mode === 'simple' ? null : [expandBtn]);
     }
@@ -561,6 +611,7 @@ export function mountWorkbench({
             activeTab,
             String(aiPending),
             ...CORE_PAGES.map(p => `${p.id}\0${p.label()}`),
+            `${API_PAGE.id}\0${API_PAGE.label()}`,
             `${PLUGINS_PAGE.id}\0${PLUGINS_PAGE.label()}`,
             `${FOOTER_PAGE.id}\0${FOOTER_PAGE.label()}`,
             ...enabledWorkspaces.map((ws) => {
@@ -609,7 +660,7 @@ export function mountWorkbench({
                 enabledWorkspaces.length ? h('div', { class: 'wb-rail-sep', 'aria-hidden': 'true' }) : null,
                 enabledWorkspaces.length ? h('div', { class: 'wb-rail-sec', text: i18n('Enabled features') }) : null,
                 enabledWorkspaces.map(wsTab),
-                h('div', { class: 'wb-rail-foot' }, railMoreFeatures(quickFeatures), coreTab(PLUGINS_PAGE), coreTab(FOOTER_PAGE)),
+                h('div', { class: 'wb-rail-foot' }, railMoreFeatures(quickFeatures), coreTab(API_PAGE), coreTab(PLUGINS_PAGE), coreTab(FOOTER_PAGE)),
             );
             rail.scrollLeft = prevRailScrollLeft;
             lastRailSignature = railSignature;

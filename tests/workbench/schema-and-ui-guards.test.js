@@ -372,12 +372,11 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         await flush();
 
         expect(settingsPage.el.textContent).not.toContain('Interface mode');
-        expect(settingsPage.el.textContent).not.toContain('Manage in API Settings');
-        const cmBtn = [...settingsPage.el.querySelectorAll('.wb-aux-card button')].find(b => b.textContent.includes('Open Connection Manager'));
-        expect(cmBtn).toBeDefined();
-        cmBtn.click();
-        expect(openCm).toHaveBeenCalledTimes(1);
-        expect(go).not.toHaveBeenCalled();
+        const apiBtn = [...settingsPage.el.querySelectorAll('.wb-aux-card button')].find(b => b.textContent.includes('Manage in API Settings'));
+        expect(apiBtn).toBeDefined();
+        apiBtn.click();
+        expect(go).toHaveBeenCalledWith('api');
+        expect(openCm).not.toHaveBeenCalled();
 
         const restoreBtn = [...settingsPage.el.querySelectorAll('#wb-rules button')].find(b => b.textContent.includes('Restore 2 ignored'));
         expect(restoreBtn).toBeDefined();

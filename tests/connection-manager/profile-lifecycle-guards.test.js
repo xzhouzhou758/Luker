@@ -14,6 +14,8 @@ const eventListeners = new Map();
 const emittedEvents = [];
 let saveSettingsResult = { ok: true };
 let popupInputResult = null;
+let popupConfirmImpl = async () => true;
+let readSecretStateResult = true;
 let registeredExtensionApi = null;
 const slashCommands = {};
 
@@ -69,6 +71,7 @@ jest.unstable_mockModule('../../public/script.js', () => ({
         CONNECTION_PROFILE_DELETED: 'connection_profile_deleted',
         CHATCOMPLETION_SOURCE_CHANGED: 'chatcompletion_source_changed',
         MAIN_API_CHANGED: 'main_api_changed',
+        SECRET_ROTATED: 'secret_rotated',
     },
     eventSource: {
         on: jest.fn((evt, cb) => {
@@ -80,6 +83,7 @@ jest.unstable_mockModule('../../public/script.js', () => ({
             emittedEvents.push([evt, ...args]);
         }),
     },
+    getRequestHeaders: () => ({ 'X-CSRF-Token': 'test' }),
     main_api: 'openai',
     online_status: 'connected',
     saveSettings: jest.fn(async () => saveSettingsResult),
@@ -105,7 +109,7 @@ jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
 
 jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
     callGenericPopup: jest.fn(async () => popupInputResult),
-    Popup: { show: { confirm: jest.fn(async () => true) } },
+    Popup: { show: { confirm: jest.fn((...args) => popupConfirmImpl(...args)) } },
     POPUP_RESULT: { AFFIRMATIVE: 1 },
     POPUP_TYPE: { INPUT: 2, TEXT: 1 },
 }));
@@ -167,6 +171,8 @@ jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/emb
     deleteEmbeddingProfile: jest.fn(),
     createRerankProfileStub: jest.fn(),
     deleteRerankProfile: jest.fn(),
+    getEmbeddingSourceDef: () => null,
+    getRerankSourceDef: () => null,
     listEmbeddingProfiles: () => [],
     listRerankProfiles: () => [],
     mountInlineProfileEditor: jest.fn(),
@@ -180,10 +186,15 @@ jest.unstable_mockModule('../../public/scripts/i18n.js', () => ({
     translate: (s) => s,
 }));
 
+const secret_state = {
+    api_key_openai: [{ id: 'sec-prev-active', label: 'Prev Active', active: true }],
+};
 jest.unstable_mockModule('../../public/scripts/secrets.js', () => ({
     getSecretLabelById: () => '',
-    SECRET_KEYS: { OPENAI: 'api_key_openai', CUSTOM: 'api_key_custom' },
-    writeSecret: jest.fn(),
+    readSecretState: jest.fn(async () => readSecretStateResult),
+    secret_state,
+    SECRET_KEYS: { OPENAI: 'api_key_openai', CUSTOM: 'api_key_custom', CLAUDE: 'api_key_claude', MAKERSUITE: 'api_key_makersuite', DEEPSEEK: 'api_key_deepseek', OPENROUTER: 'api_key_openrouter' },
+    writeSecret: jest.fn(async () => 'sec-new-written'),
 }));
 
 jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
@@ -280,6 +291,8 @@ describe('connection-manager extension API surface and rollback guards', () => {
         registeredExtensionApi = null;
         saveSettingsResult = { ok: true };
         popupInputResult = null;
+        popupConfirmImpl = async () => true;
+        readSecretStateResult = true;
 
         for (const key of Object.keys(slashCommands)) {
             delete slashCommands[key];
@@ -332,9 +345,18 @@ describe('connection-manager extension API surface and rollback guards', () => {
         await init();
     });
 
-    test('registers getState and openPlugDrawer on connection-manager extension API', () => {
+    test('registers full connection-manager extension API surface', () => {
         expect(registeredExtensionApi).toBeTruthy();
-        expect(Object.keys(registeredExtensionApi).sort()).toEqual(['getState', 'openPlugDrawer']);
+        expect(Object.keys(registeredExtensionApi).sort()).toEqual([
+            'createQuickProfile',
+            'deleteProfile',
+            'fetchModels',
+            'getState',
+            'listProfiles',
+            'openPlugDrawer',
+            'selectMainProfile',
+            'setAuxiliaryConfig',
+        ]);
         const state = registeredExtensionApi.getState();
         expect(state.selectedProfileId).toBe('prof-aux');
         expect(state.auxiliaryProfile).toBe('Aux Worker');
@@ -462,5 +484,60 @@ describe('connection-manager extension API surface and rollback guards', () => {
 
         expect(extension_settings.connectionManager.selectedProfile).toBe('prof-main');
         consoleErrorSpy.mockRestore();
+    });
+
+    test('selectMainProfile returns ok=false and rolls back selectedProfile when command execution fails', async () => {
+        const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        slashCommands.model.callback = jest.fn(async () => {
+            throw new Error('model switch failed');
+        });
+
+        const res = await registeredExtensionApi.selectMainProfile('prof-main');
+
+        expect(res.ok).toBe(false);
+        expect(extension_settings.connectionManager.selectedProfile).toBe('prof-aux');
+        consoleErrorSpy.mockRestore();
+        consoleWarnSpy.mockRestore();
+    });
+
+    test('deleteProfile re-resolves target index after confirm await so concurrent array shifts delete the right profile', async () => {
+        popupConfirmImpl = async () => {
+            // Simulate another profile being unshifted at index 0 while confirm popup is awaiting user input
+            extension_settings.connectionManager.profiles.unshift({
+                id: 'prof-inserted-during-await',
+                name: 'Inserted During Confirm',
+                mode: 'cc',
+                api: 'openai',
+                model: 'gpt-4o',
+                exclude: [],
+            });
+            return true;
+        };
+
+        const res = await registeredExtensionApi.deleteProfile('prof-main', { confirm: true });
+
+        expect(res).toMatchObject({ ok: true, id: 'prof-main', name: 'Main Profile' });
+        const remainingIds = extension_settings.connectionManager.profiles.map((p) => p.id);
+        expect(remainingIds).toEqual(['prof-inserted-during-await', 'prof-aux', 'prof-third']);
+    });
+
+    test('createQuickProfile reports failure when readSecretState fails during active secret restoration', async () => {
+        const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        globalThis.fetch = jest.fn(async () => ({ ok: true, status: 200 }));
+        readSecretStateResult = false;
+
+        const res = await registeredExtensionApi.createQuickProfile({
+            mode: 'cc',
+            name: 'Backup Key Profile',
+            provider: 'openai',
+            apiKey: 'sk-test-123456',
+            model: 'gpt-5-mini',
+            assignTo: 'auxiliary',
+        });
+
+        expect(res.ok).toBe(false);
+        expect(res.profile?.name).toBe('Backup Key Profile');
+        consoleWarnSpy.mockRestore();
     });
 });

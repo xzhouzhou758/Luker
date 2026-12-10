@@ -1,6 +1,7 @@
 /* eslint-disable dot-notation */
 import express from 'express';
 import fetch from 'node-fetch';
+import { ProxyAgent, proxies } from 'proxy-agent';
 import urlJoin from 'url-join';
 
 import {
@@ -20,6 +21,7 @@ import {
 import { normalizeProviderBaseUrl } from '../../util/base-url.js';
 import { redactError, redactText, sanitizeUrl } from '../../util/redact.js';
 import { createProxyBoundFetch, createRequestProxyAgent } from '../../request-proxy.js';
+import { getSettingsRepo, isStorageInitialized } from '../../storage/index.js';
 import {
     getPromptNames,
     postProcessPrompt,
@@ -58,7 +60,7 @@ import { dispatchElectronHub } from '../../luker-dispatch/providers/chat-complet
 import { dispatchAzureOpenAI } from '../../luker-dispatch/providers/chat-completions/azure-openai.js';
 import { dispatchOpenAICompatible } from '../../luker-dispatch/providers/chat-completions/openai-compatible.js';
 import { dispatchOpenAIResponses } from '../../luker-dispatch/providers/chat-completions/openai-responses.js';
-import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
+import { fetchGoogleModels, GoogleModelsHttpError, GoogleModelsResponseError } from './google-models.js';
 import { buildVertexModelsUrl, fetchVertexModels, VertexModelsHttpError } from './vertex-models.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -738,6 +740,877 @@ router.post('/status', async function (request, statusResponse) {
         } else {
             statusResponse.end();
         }
+    }
+});
+
+const PROBE_MODELS_TIMEOUT_MS = 20_000;
+
+// Largest real-world model catalogs (e.g. OpenRouter's 400+ model metadata feed
+// or a 1,000-entry Google AI Studio page) are ~150 KiB to 1.5 MiB. Capping the
+// buffered JSON body at 10 MiB leaves >6x headroom for catalog growth while
+// bounding per-probe V8 heap expansion (Buffer + UTF-8 string + parsed AST,
+// roughly 4-5x wire size) to ~40-50 MiB so a rogue upstream stream cannot OOM Node.
+export const MAX_PROBE_MODELS_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+const PROBE_SECRET_KEYS = Object.freeze({
+    openai: SECRET_KEYS.OPENAI,
+    claude: SECRET_KEYS.CLAUDE,
+    makersuite: SECRET_KEYS.MAKERSUITE,
+    palm: SECRET_KEYS.MAKERSUITE,
+    deepseek: SECRET_KEYS.DEEPSEEK,
+    openrouter: SECRET_KEYS.OPENROUTER,
+    custom: SECRET_KEYS.CUSTOM,
+    cohere: SECRET_KEYS.COHERE,
+    jina: SECRET_KEYS.JINA,
+    siliconflow: SECRET_KEYS.SILICONFLOW,
+    togetherai: SECRET_KEYS.TOGETHERAI,
+    mistral: SECRET_KEYS.MISTRALAI,
+    mistralai: SECRET_KEYS.MISTRALAI,
+    electronhub: SECRET_KEYS.ELECTRONHUB,
+    chutes: SECRET_KEYS.CHUTES,
+    nanogpt: SECRET_KEYS.NANOGPT,
+    xai: SECRET_KEYS.XAI,
+    moonshot: SECRET_KEYS.MOONSHOT,
+    groq: SECRET_KEYS.GROQ,
+});
+
+const PROBE_DEFAULT_OPENAI_COMPAT_URLS = Object.freeze({
+    openai: API_OPENAI,
+    deepseek: API_DEEPSEEK.replace('/beta', ''),
+    openrouter: 'https://openrouter.ai/api/v1',
+    jina: 'https://api.jina.ai/v1',
+    togetherai: 'https://api.together.xyz/v1',
+    mistral: API_MISTRAL,
+    mistralai: API_MISTRAL,
+    electronhub: API_ELECTRONHUB,
+    chutes: API_CHUTES,
+    nanogpt: API_NANOGPT,
+    xai: API_XAI,
+    moonshot: API_MOONSHOT,
+    groq: API_GROQ,
+});
+
+// Only chat-completion providers that legitimately send a stored `secrets.json`
+// key to a user-configured `api-url` / `base-url` in `/status` and `luker-dispatch`
+// may match persisted `cc` Connection Manager profiles when `allowKeysExposure` is false.
+// Fixed-endpoint official providers (OpenRouter, Cohere, Groq, SiliconFlow, Jina,
+// TogetherAI, Chutes, ElectronHub, NanoGPT, PaLM, etc.) are restricted to their
+// official base URLs whenever a saved secret is used.
+const SAVED_SECRET_CUSTOM_URL_CC_SOURCES = new Set([
+    CHAT_COMPLETION_SOURCES.CUSTOM,
+    CHAT_COMPLETION_SOURCES.OPENAI,
+    CHAT_COMPLETION_SOURCES.CLAUDE,
+    CHAT_COMPLETION_SOURCES.MAKERSUITE,
+    'mistral',
+    CHAT_COMPLETION_SOURCES.MISTRALAI,
+    CHAT_COMPLETION_SOURCES.DEEPSEEK,
+    CHAT_COMPLETION_SOURCES.XAI,
+    CHAT_COMPLETION_SOURCES.MOONSHOT,
+]);
+
+function normalizeCcProfileSourceAlias(rawSource) {
+    const cleaned = String(rawSource || '').trim().toLowerCase();
+    if (cleaned === 'google' || cleaned === 'gemini') return CHAT_COMPLETION_SOURCES.MAKERSUITE;
+    if (cleaned === 'anthropic') return CHAT_COMPLETION_SOURCES.CLAUDE;
+    if (cleaned === 'oai') return CHAT_COMPLETION_SOURCES.OPENAI;
+    if (cleaned === 'mistral') return CHAT_COMPLETION_SOURCES.MISTRALAI;
+    return cleaned;
+}
+
+class ProbeUpstreamError extends Error {
+    /**
+     * @param {number} status
+     * @param {string} message
+     */
+    constructor(status, message) {
+        super(message);
+        this.name = 'ProbeUpstreamError';
+        this.status = status;
+    }
+}
+
+/**
+ * Validates that a probe URL uses http/https, has a non-empty hostname, and
+ * contains no embedded userinfo credentials.
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function isValidProbeHttpUrl(raw) {
+    try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return false;
+        }
+        if (!parsed.hostname || parsed.username || parsed.password) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Creates a request-scoped non-pooling ProxyAgent for a one-off probe without
+ * inserting untrusted draft URLs into the global `requestProxyAgents` cache,
+ * and blocks per-request proxy overrides when `privateAddressWhitelist` is active.
+ * @param {unknown} rawProxy
+ * @returns {ProxyAgent | undefined}
+ */
+function createEphemeralProbeProxyAgent(rawProxy) {
+    const trimmed = String(rawProxy ?? '').trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    if (getConfigValue('privateAddressWhitelist.enabled', false, 'boolean')) {
+        throw new ProbeUpstreamError(
+            403,
+            'Per-request network_proxy is not permitted when privateAddressWhitelist is enabled.',
+        );
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new ProbeUpstreamError(400, 'Invalid or unsupported network proxy URL.');
+    }
+    const protocol = parsed.protocol.replace(/:$/, '');
+    if (!Object.hasOwn(proxies, protocol)) {
+        throw new ProbeUpstreamError(400, 'Invalid or unsupported network proxy URL.');
+    }
+    return new ProxyAgent({
+        getProxyForUrl: () => trimmed,
+        keepAlive: false,
+    });
+}
+
+/**
+ * Appends `subPath` onto `baseUrl`'s pathname via the URL API so existing query
+ * parameters survive intact and fragments are stripped cleanly.
+ * @param {string} baseUrl
+ * @param {string} subPath
+ * @param {Record<string, string>} [extraQuery]
+ * @returns {string}
+ */
+function buildProbeEndpointUrl(baseUrl, subPath, extraQuery = {}) {
+    const parsed = new URL(baseUrl);
+    parsed.hash = '';
+    const cleanBase = parsed.pathname.replace(/\/+$/, '');
+    const cleanSub = String(subPath || '').replace(/^\/+/, '');
+    parsed.pathname = cleanSub ? `${cleanBase}/${cleanSub}` : (cleanBase || '/');
+    for (const [key, value] of Object.entries(extraQuery)) {
+        if (value !== undefined && value !== null && value !== '') {
+            parsed.searchParams.set(key, value);
+        }
+    }
+    return parsed.toString();
+}
+
+/**
+ * Normalizes a Cohere base URL for model catalog probing. `normalizeProviderBaseUrl`
+ * defaults bare Cohere hosts to `/v2` (for chat/embed/rerank), whereas Cohere's
+ * model listing endpoint is `/v1/models`.
+ * @param {string} rawCustomUrl
+ * @returns {string}
+ */
+function normalizeCohereModelsBaseUrl(rawCustomUrl) {
+    if (!rawCustomUrl) {
+        return 'https://api.cohere.com/v1';
+    }
+    const normalized = normalizeProviderBaseUrl('cohere', rawCustomUrl);
+    const parsed = new URL(normalized);
+    parsed.hash = '';
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (!cleanPath || cleanPath === '/v2' || cleanPath.endsWith('/v2')) {
+        parsed.pathname = `${cleanPath.replace(/\/v2$/, '')}/v1`;
+    }
+    return parsed.toString();
+}
+
+/**
+ * Canonicalizes a probe base URL for origin + base-path comparison when matching
+ * against official provider endpoints or saved Connection Manager profiles.
+ * @param {string} source
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function canonicalizeProbeTargetKey(source, rawUrl) {
+    if (!rawUrl || !isValidProbeHttpUrl(rawUrl)) {
+        return '';
+    }
+    try {
+        let normalized;
+        if (source === 'cohere') {
+            normalized = normalizeCohereModelsBaseUrl(rawUrl);
+        } else {
+            const normSource = source === 'mistralai' ? 'mistral' : source;
+            normalized = normalizeProviderBaseUrl(normSource, rawUrl);
+        }
+        const parsed = new URL(normalized);
+        const cleanPath = parsed.pathname.replace(/\/+$/, '');
+        return `${parsed.origin.toLowerCase()}${cleanPath}`;
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Returns the canonical official base URLs for a built-in provider, or an empty
+ * list for user-defined endpoints (`custom`, `ollama`, `vllm`, `llamacpp`).
+ * @param {string} source
+ * @returns {string[]}
+ */
+function getOfficialCanonicalUrlsForSource(source) {
+    if (source === CHAT_COMPLETION_SOURCES.CLAUDE) {
+        return [canonicalizeProbeTargetKey(source, API_CLAUDE)];
+    }
+    if (source === CHAT_COMPLETION_SOURCES.MAKERSUITE || source === 'palm') {
+        return [canonicalizeProbeTargetKey(source, API_MAKERSUITE)];
+    }
+    if (source === 'cohere') {
+        return [
+            canonicalizeProbeTargetKey('cohere', 'https://api.cohere.com/v1'),
+            canonicalizeProbeTargetKey('cohere', API_COHERE_V1),
+        ];
+    }
+    if (source === 'siliconflow') {
+        return [
+            canonicalizeProbeTargetKey('siliconflow', API_SILICONFLOW),
+            canonicalizeProbeTargetKey('siliconflow', API_SILICONFLOW_CN),
+        ];
+    }
+    if (Object.hasOwn(PROBE_DEFAULT_OPENAI_COMPAT_URLS, source)) {
+        return [canonicalizeProbeTargetKey(source, PROBE_DEFAULT_OPENAI_COMPAT_URLS[source])];
+    }
+    return [];
+}
+
+/**
+ * Reads saved `cc` Connection Manager profile URLs bound to `secretId` AND
+ * matching the exact provider `source` from persisted server settings.
+ * @param {import('express').Request} request
+ * @param {string} source
+ * @param {string} mode
+ * @param {string} secretId
+ * @returns {Promise<string[]>}
+ */
+async function readSavedProfileUrlsForSecret(request, source, mode, secretId) {
+    if (!secretId || mode !== 'cc' || !SAVED_SECRET_CUSTOM_URL_CC_SOURCES.has(source)) {
+        return [];
+    }
+    let settingsDoc = null;
+    try {
+        const handle = request.user?.profile?.handle;
+        if (handle && isStorageInitialized()) {
+            settingsDoc = await getSettingsRepo().get(handle);
+        }
+    } catch {
+        settingsDoc = null;
+    }
+
+    const profiles = settingsDoc?.extension_settings?.connectionManager?.profiles;
+    if (!Array.isArray(profiles)) {
+        return [];
+    }
+    const expectedSource = normalizeCcProfileSourceAlias(source);
+    const urls = [];
+    for (const profile of profiles) {
+        if (!profile || typeof profile !== 'object') continue;
+        if (String(profile['secret-id'] || '').trim() !== secretId) continue;
+        const profileMode = String(profile.mode || 'cc').trim().toLowerCase();
+        if (profileMode && profileMode !== 'cc') continue;
+        const profileSource = normalizeCcProfileSourceAlias(profile.api || profile.source || '');
+        if (!profileSource || profileSource !== expectedSource) continue;
+        const savedUrl = source === CHAT_COMPLETION_SOURCES.CUSTOM
+            ? String(profile['api-url'] || '').trim()
+            : String(profile['base-url'] || profile['api-url'] || '').trim();
+        if (savedUrl && isValidProbeHttpUrl(savedUrl)) {
+            urls.push(savedUrl);
+        }
+    }
+    return urls;
+}
+
+/**
+ * Resolves the API key and effective custom URL for `/probe-models`, preventing
+ * saved secrets from being exfiltrated to arbitrary `custom_url` hosts when
+ * `allowKeysExposure` is disabled.
+ * @param {import('express').Request} request
+ * @param {{
+ *   source: string,
+ *   mode: string,
+ *   rawCustomUrl: string,
+ *   inlineKey: string,
+ *   secretId: string | null,
+ *   allowSavedSecret: boolean,
+ * }} params
+ * @returns {Promise<{ apiKey: string, effectiveCustomUrl: string }>}
+ */
+async function resolveProbeCredentials(request, {
+    source,
+    mode,
+    rawCustomUrl,
+    inlineKey,
+    secretId,
+    allowSavedSecret,
+}) {
+    if (inlineKey) {
+        return { apiKey: inlineKey, effectiveCustomUrl: rawCustomUrl };
+    }
+
+    const secretKey = Object.hasOwn(PROBE_SECRET_KEYS, source) ? PROBE_SECRET_KEYS[source] : null;
+    if (!secretKey || (!secretId && !allowSavedSecret)) {
+        return { apiKey: '', effectiveCustomUrl: rawCustomUrl };
+    }
+
+    const keysExposureAllowed = Boolean(getConfigValue('allowKeysExposure', false, 'boolean'));
+    if (keysExposureAllowed) {
+        const apiKey = readSecret(request.user?.directories, secretKey, secretId) || '';
+        return { apiKey, effectiveCustomUrl: rawCustomUrl };
+    }
+
+    const officialUrls = getOfficialCanonicalUrlsForSource(source).filter(Boolean);
+
+    if (!rawCustomUrl) {
+        if (officialUrls.length > 0) {
+            const apiKey = readSecret(request.user?.directories, secretKey, secretId) || '';
+            return { apiKey, effectiveCustomUrl: '' };
+        }
+        if (secretId) {
+            const savedUrls = await readSavedProfileUrlsForSecret(request, source, mode, secretId);
+            const uniqueCanonical = new Set(savedUrls.map(u => canonicalizeProbeTargetKey(source, u)).filter(Boolean));
+            if (uniqueCanonical.size === 1) {
+                const apiKey = readSecret(request.user?.directories, secretKey, secretId) || '';
+                return { apiKey, effectiveCustomUrl: savedUrls[0] };
+            }
+        }
+        return { apiKey: '', effectiveCustomUrl: '' };
+    }
+
+    const requestedCanonical = canonicalizeProbeTargetKey(source, rawCustomUrl);
+    if (requestedCanonical && officialUrls.includes(requestedCanonical)) {
+        const apiKey = readSecret(request.user?.directories, secretKey, secretId) || '';
+        return { apiKey, effectiveCustomUrl: rawCustomUrl };
+    }
+
+    if (secretId && requestedCanonical) {
+        const savedUrls = await readSavedProfileUrlsForSecret(request, source, mode, secretId);
+        const matchesSaved = savedUrls.some(u => canonicalizeProbeTargetKey(source, u) === requestedCanonical);
+        if (matchesSaved) {
+            const apiKey = readSecret(request.user?.directories, secretKey, secretId) || '';
+            return { apiKey, effectiveCustomUrl: rawCustomUrl };
+        }
+    }
+
+    throw new ProbeUpstreamError(
+        403,
+        'Refusing to send a saved API key to an unsaved custom URL while allowKeysExposure is disabled.',
+    );
+}
+
+/**
+ * Reads and parses an upstream JSON response with a strict streaming byte cap,
+ * distinguishing oversized bodies and HTTP-200 non-JSON pages from network errors.
+ * @param {import('node-fetch').Response} upstream
+ * @param {number} [maxBytes]
+ * @returns {Promise<any>}
+ */
+async function readProbeJsonBounded(upstream, maxBytes = MAX_PROBE_MODELS_RESPONSE_BYTES) {
+    const clHeader = upstream.headers?.get?.('content-length');
+    if (clHeader) {
+        const declared = Number(clHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+            upstream.body?.destroy?.();
+            throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+        }
+    }
+
+    let rawText = '';
+    try {
+        if (upstream.body && typeof upstream.body[Symbol.asyncIterator] === 'function') {
+            const chunks = [];
+            let total = 0;
+            for await (const chunk of upstream.body) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                total += buf.length;
+                if (total > maxBytes) {
+                    upstream.body?.destroy?.();
+                    throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+                }
+                chunks.push(buf);
+            }
+            rawText = Buffer.concat(chunks, total).toString('utf8');
+        } else {
+            rawText = await upstream.text();
+            if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+                throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+            }
+        }
+    } catch (error) {
+        if (error instanceof ProbeUpstreamError) {
+            throw error;
+        }
+        if (error?.type === 'max-size') {
+            throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+        }
+        throw error;
+    }
+
+    try {
+        return JSON.parse(rawText);
+    } catch {
+        throw new ProbeUpstreamError(
+            502,
+            'Upstream endpoint returned HTTP 200 with non-JSON content. Verify that the API URL points to the API base path.',
+        );
+    }
+}
+
+/**
+ * Wraps `fetchWithTimeout` for multi-page `fetchGoogleModels` calls so all pages
+ * share a single cumulative `maxTotalBytes` budget and non-2xx bodies are destroyed.
+ * @param {(url: string, init?: object) => Promise<import('node-fetch').Response>} fetchWithTimeout
+ * @param {number} [maxTotalBytes]
+ */
+function createBoundedGoogleProbeFetch(fetchWithTimeout, maxTotalBytes = MAX_PROBE_MODELS_RESPONSE_BYTES) {
+    let remainingBytes = maxTotalBytes;
+    return async (url, init = {}) => {
+        if (remainingBytes <= 0) {
+            throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+        }
+        const upstream = await fetchWithTimeout(url, {
+            ...init,
+            size: remainingBytes,
+        });
+        if (!upstream.ok) {
+            upstream.body?.destroy?.();
+            return upstream;
+        }
+        const boundedJson = async () => {
+            const clHeader = upstream.headers?.get?.('content-length');
+            if (clHeader) {
+                const declared = Number(clHeader);
+                if (Number.isFinite(declared) && declared > remainingBytes) {
+                    upstream.body?.destroy?.();
+                    throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+                }
+            }
+            let rawText = '';
+            try {
+                if (upstream.body && typeof upstream.body[Symbol.asyncIterator] === 'function') {
+                    const chunks = [];
+                    let pageBytes = 0;
+                    for await (const chunk of upstream.body) {
+                        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                        pageBytes += buf.length;
+                        if (pageBytes > remainingBytes) {
+                            upstream.body?.destroy?.();
+                            throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+                        }
+                        chunks.push(buf);
+                    }
+                    remainingBytes -= pageBytes;
+                    rawText = Buffer.concat(chunks, pageBytes).toString('utf8');
+                } else {
+                    rawText = await upstream.text();
+                    const byteLen = Buffer.byteLength(rawText, 'utf8');
+                    if (byteLen > remainingBytes) {
+                        throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+                    }
+                    remainingBytes -= byteLen;
+                }
+            } catch (err) {
+                if (err instanceof ProbeUpstreamError) throw err;
+                if (err?.type === 'max-size') {
+                    throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+                }
+                throw err;
+            }
+            return JSON.parse(rawText);
+        };
+        Object.defineProperty(upstream, 'json', {
+            value: boundedJson,
+            configurable: true,
+        });
+        return upstream;
+    };
+}
+
+/**
+ * Sends a structured failure response for non-2xx (including blocked 3xx redirect)
+ * upstream responses without forwarding redirect Location headers to the browser.
+ * @param {import('express').Response} response
+ * @param {import('node-fetch').Response} upstream
+ */
+function sendProbeUpstreamHttpFailure(response, upstream) {
+    upstream.body?.destroy?.();
+    if (upstream.status >= 300 && upstream.status < 400) {
+        return response.status(502).send({
+            error: true,
+            status: upstream.status,
+            message: 'Upstream models endpoint returned an unexpected redirect.',
+        });
+    }
+    const status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
+    return response.status(status).send({
+        error: true,
+        status: upstream.status,
+        message: `Upstream returned HTTP ${upstream.status} ${upstream.statusText || ''}`.trim(),
+    });
+}
+
+/**
+ * Extracts a deduplicated list of model identifiers across provider catalog shapes.
+ * @param {any} payload
+ * @returns {string[]}
+ */
+function extractProbeModelIds(payload) {
+    const rawList = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.data)
+            ? payload.data
+            : Array.isArray(payload?.models)
+                ? payload.models
+                : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+        let id = '';
+        if (typeof item === 'string') {
+            id = item.trim();
+        } else if (item && typeof item === 'object') {
+            id = String(item.id || item.name || item.model || '').trim();
+        }
+        if (id.startsWith('models/')) {
+            id = id.slice('models/'.length).trim();
+        }
+        if (id && !seen.has(id)) {
+            seen.add(id);
+            out.push(id);
+        }
+    }
+    return out;
+}
+
+/**
+ * Safely probes an upstream `/models` catalog for saved or draft Connection Manager
+ * inputs without persisting draft keys, following cross-origin redirects, or
+ * leaking saved secrets to arbitrary custom URLs.
+ */
+router.post('/probe-models', async function (request, response) {
+    const controller = new AbortController();
+    let timedOut = false;
+    let clientClosed = false;
+    let ephemeralProxyAgent;
+    const timeout = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, PROBE_MODELS_TIMEOUT_MS);
+    const onResponseClose = () => {
+        if (!response.writableEnded) {
+            clientClosed = true;
+            controller.abort();
+        }
+    };
+    response.on('close', onResponseClose);
+
+    try {
+        if (!request.body || typeof request.body !== 'object') {
+            return response.status(400).send({ error: true, message: 'Invalid request body.' });
+        }
+
+        const rootFetch = request.app?.locals?.probeFetchImpl || fetch;
+        ephemeralProxyAgent = createEphemeralProbeProxyAgent(request.body.network_proxy);
+        const baseFetchImpl = createProxyBoundFetch(rootFetch, ephemeralProxyAgent);
+        const fetchWithTimeout = (url, init = {}) => baseFetchImpl(url, {
+            ...init,
+            redirect: 'manual',
+            signal: controller.signal,
+            size: MAX_PROBE_MODELS_RESPONSE_BYTES,
+        });
+
+        const rawMode = String(request.body.mode || 'cc').trim().toLowerCase();
+        const mode = rawMode === 'embed' || rawMode === 'rerank' ? rawMode : 'cc';
+        const rawSource = String(request.body.chat_completion_source || request.body.provider || '').trim().toLowerCase();
+        const sourceAliases = {
+            google: mode === 'embed' ? 'palm' : 'makersuite',
+            gemini: mode === 'embed' ? 'palm' : 'makersuite',
+            anthropic: 'claude',
+            oai: 'openai',
+        };
+        const source = sourceAliases[rawSource] || rawSource;
+        if (!source) {
+            return response.status(400).send({ error: true, message: 'Provider is required.' });
+        }
+
+        const requestedCustomUrl = String(request.body.custom_url || request.body.base_url || '').trim();
+        if (requestedCustomUrl && !isValidProbeHttpUrl(requestedCustomUrl)) {
+            return response.status(400).send({
+                error: true,
+                message: 'Invalid API URL. Must use http:// or https:// without embedded credentials.',
+            });
+        }
+
+        const inlineKey = String(request.body.api_key || '').trim();
+        const secretId = String(request.body.secret_id || '').trim() || null;
+        const allowSavedSecret = request.body.allow_saved_secret === true;
+
+        const { apiKey, effectiveCustomUrl: rawCustomUrl } = await resolveProbeCredentials(request, {
+            source,
+            mode,
+            rawCustomUrl: requestedCustomUrl,
+            inlineKey,
+            secretId,
+            allowSavedSecret,
+        });
+
+        // 1) Anthropic / Claude
+        if (source === CHAT_COMPLETION_SOURCES.CLAUDE) {
+            const baseUrl = normalizeProviderBaseUrl('claude', rawCustomUrl || API_CLAUDE);
+            if (!apiKey && !rawCustomUrl) {
+                return response.status(400).send({ error: true, message: 'API key is required.' });
+            }
+            const modelsUrl = buildProbeEndpointUrl(baseUrl, 'models');
+            const upstream = await fetchWithTimeout(modelsUrl, {
+                method: 'GET',
+                headers: {
+                    'Accept': 'application/json',
+                    'anthropic-version': '2023-06-01',
+                    ...(apiKey ? { 'x-api-key': apiKey } : {}),
+                },
+            });
+            if (!upstream.ok) {
+                return sendProbeUpstreamHttpFailure(response, upstream);
+            }
+            const data = await readProbeJsonBounded(upstream);
+            return response.send({ models: extractProbeModelIds(data) });
+        }
+
+        // 2) Google AI Studio (Gemini / PaLM)
+        if (source === CHAT_COMPLETION_SOURCES.MAKERSUITE || source === 'palm') {
+            const baseUrl = normalizeProviderBaseUrl('makersuite', rawCustomUrl || API_MAKERSUITE);
+            if (!apiKey && !rawCustomUrl) {
+                return response.status(400).send({ error: true, message: 'API key is required.' });
+            }
+            const apiVersion = getConfigValue('gemini.apiVersion', 'v1beta');
+            const modelsUrl = buildProbeEndpointUrl(
+                baseUrl,
+                `${apiVersion}/models`,
+                apiKey ? { key: apiKey } : {},
+            );
+            const supportedMethods = mode === 'embed'
+                ? ['embedContent', 'batchEmbedContents']
+                : ['generateContent'];
+            try {
+                const googleFetch = createBoundedGoogleProbeFetch(fetchWithTimeout, MAX_PROBE_MODELS_RESPONSE_BYTES);
+                const googleModels = await fetchGoogleModels(modelsUrl, googleFetch, { supportedMethods });
+                const models = extractProbeModelIds(googleModels);
+                return response.send({ models });
+            } catch (error) {
+                if (clientClosed || timedOut || controller.signal.aborted || error?.name === 'AbortError' || error?.cause?.name === 'AbortError') {
+                    throw error;
+                }
+                if (error instanceof GoogleModelsHttpError) {
+                    if (error.status >= 300 && error.status < 400) {
+                        return response.status(502).send({
+                            error: true,
+                            status: error.status,
+                            message: 'Upstream models endpoint returned an unexpected redirect.',
+                        });
+                    }
+                    const status = error.status >= 400 && error.status < 600 ? error.status : 502;
+                    return response.status(status).send({
+                        error: true,
+                        status: error.status,
+                        message: `Upstream returned HTTP ${error.status} ${error.statusText || ''}`.trim(),
+                    });
+                }
+                if (error instanceof GoogleModelsResponseError) {
+                    const cause = /** @type {any} */ (error.cause);
+                    if (cause instanceof ProbeUpstreamError || cause?.name === 'ProbeUpstreamError') {
+                        throw new ProbeUpstreamError(Number(cause.status) || 502, cause.message);
+                    }
+                    if (cause?.type === 'max-size') {
+                        throw new ProbeUpstreamError(502, 'Upstream models response exceeded the 10 MiB safety limit.');
+                    }
+                    if (!cause || cause instanceof SyntaxError || cause?.type === 'invalid-json') {
+                        throw new ProbeUpstreamError(
+                            502,
+                            'Upstream endpoint returned HTTP 200 with invalid or non-JSON models payload.',
+                        );
+                    }
+                }
+                throw error;
+            }
+        }
+
+        // 3) Ollama (/api/tags)
+        if (source === 'ollama') {
+            if (!rawCustomUrl) {
+                return response.status(400).send({ error: true, message: 'API URL is required.' });
+            }
+            const baseUrl = normalizeProviderBaseUrl('ollama', rawCustomUrl);
+            const tagsUrl = buildProbeEndpointUrl(baseUrl, 'api/tags');
+            const upstream = await fetchWithTimeout(tagsUrl, {
+                method: 'GET',
+                headers: {
+                    'Accept': 'application/json',
+                    ...(apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {}),
+                },
+            });
+            if (!upstream.ok) {
+                return sendProbeUpstreamHttpFailure(response, upstream);
+            }
+            const data = await readProbeJsonBounded(upstream);
+            return response.send({ models: extractProbeModelIds(data) });
+        }
+
+        // 4) Cohere (/v1/models)
+        if (source === 'cohere') {
+            if (!apiKey && !rawCustomUrl) {
+                return response.status(400).send({ error: true, message: 'API key is required.' });
+            }
+            const baseUrl = normalizeCohereModelsBaseUrl(rawCustomUrl);
+            /** @type {Record<string, string>} */
+            const cohereQuery = {};
+            if (!rawCustomUrl) {
+                cohereQuery.page_size = '100';
+                if (mode === 'embed' || mode === 'rerank') {
+                    cohereQuery.endpoint = mode;
+                }
+            }
+            const modelsUrl = buildProbeEndpointUrl(baseUrl, 'models', cohereQuery);
+            const upstream = await fetchWithTimeout(modelsUrl, {
+                method: 'GET',
+                headers: {
+                    'Accept': 'application/json',
+                    ...(apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {}),
+                },
+            });
+            if (!upstream.ok) {
+                return sendProbeUpstreamHttpFailure(response, upstream);
+            }
+            const data = await readProbeJsonBounded(upstream);
+            return response.send({ models: extractProbeModelIds(data) });
+        }
+
+        // 5) OpenAI-compatible providers (OpenAI, DeepSeek, OpenRouter, SiliconFlow, Jina, vLLM, llama.cpp, Custom, etc.)
+        let targetBaseUrl = '';
+        let modelsSubPath = 'models';
+        /** @type {Record<string, string>} */
+        const headers = { 'Accept': 'application/json' };
+        /** @type {Record<string, string>} */
+        const queryParams = {};
+
+        if (source === CHAT_COMPLETION_SOURCES.CUSTOM) {
+            if (!rawCustomUrl) {
+                return response.status(400).send({ error: true, message: 'API URL is required.' });
+            }
+            targetBaseUrl = normalizeProviderBaseUrl('custom', rawCustomUrl);
+        } else if (source === 'vllm' || source === 'llamacpp') {
+            if (!rawCustomUrl) {
+                return response.status(400).send({ error: true, message: 'API URL is required.' });
+            }
+            targetBaseUrl = normalizeProviderBaseUrl(source, rawCustomUrl);
+            modelsSubPath = 'v1/models';
+        } else if (source === 'siliconflow') {
+            const defaultSfUrl = request.body.siliconflow_endpoint === SILICONFLOW_ENDPOINT.CN
+                ? API_SILICONFLOW_CN
+                : API_SILICONFLOW;
+            targetBaseUrl = normalizeProviderBaseUrl('siliconflow', rawCustomUrl || defaultSfUrl);
+            if (!rawCustomUrl) {
+                queryParams.type = 'text';
+                if (mode === 'embed') queryParams.sub_type = 'embedding';
+                else if (mode === 'rerank') queryParams.sub_type = 'reranker';
+                else queryParams.sub_type = 'chat';
+            }
+        } else if (Object.hasOwn(PROBE_DEFAULT_OPENAI_COMPAT_URLS, source)) {
+            const normKey = source === 'mistralai' ? 'mistral' : source;
+            targetBaseUrl = normalizeProviderBaseUrl(normKey, rawCustomUrl || PROBE_DEFAULT_OPENAI_COMPAT_URLS[source]);
+            if (source === CHAT_COMPLETION_SOURCES.OPENROUTER) {
+                Object.assign(headers, OPENROUTER_HEADERS);
+                if (mode === 'embed' && !rawCustomUrl) {
+                    queryParams.output_modalities = 'embeddings';
+                }
+            }
+        } else {
+            return response.status(400).send({ error: true, message: `Model probing is not supported for provider: ${source}` });
+        }
+
+        if (!apiKey && !rawCustomUrl && source !== CHAT_COMPLETION_SOURCES.CUSTOM && source !== 'vllm' && source !== 'llamacpp') {
+            return response.status(400).send({ error: true, message: 'API key is required.' });
+        }
+        if (apiKey) {
+            headers['Authorization'] = `Bearer ${apiKey}`;
+        }
+
+        const modelsUrl = buildProbeEndpointUrl(targetBaseUrl, modelsSubPath, queryParams);
+        const upstream = await fetchWithTimeout(modelsUrl, {
+            method: 'GET',
+            headers,
+        });
+        if (!upstream.ok) {
+            return sendProbeUpstreamHttpFailure(response, upstream);
+        }
+
+        const data = await readProbeJsonBounded(upstream);
+        // Official Jina /v1/models mixes embeddings and rerankers with a `jina-ai/` prefix
+        // (aligned with src/vectors/model-list.js).
+        if (source === 'jina' && !rawCustomUrl) {
+            const items = Array.isArray(data?.data) ? data.data : [];
+            const filtered = mode === 'rerank'
+                ? items.filter((item) => /reranker|colbert/i.test(String(item?.id || '')))
+                : mode === 'embed'
+                    ? items.filter((item) => Array.isArray(item?.output_modalities) && item.output_modalities.includes('embeddings'))
+                    : items;
+            const selected = filtered.length > 0 ? filtered : items;
+            const jinaModels = extractProbeModelIds(selected.map((item) => (
+                item && typeof item === 'object'
+                    ? { ...item, id: String(item.id || '').replace(/^jina-ai\//, '') }
+                    : String(item || '').replace(/^jina-ai\//, '')
+            )));
+            return response.send({ models: jinaModels });
+        }
+
+        let models = extractProbeModelIds(data);
+        if (source === CHAT_COMPLETION_SOURCES.OPENAI && mode === 'embed' && !rawCustomUrl) {
+            const embedOnly = models.filter((id) => id.toLowerCase().includes('embedding'));
+            if (embedOnly.length > 0) {
+                models = embedOnly;
+            }
+        }
+        return response.send({ models });
+    } catch (error) {
+        if (clientClosed) {
+            if (!response.writableEnded) {
+                return response.end();
+            }
+            return;
+        }
+        if (error instanceof ProbeUpstreamError) {
+            if (!response.headersSent) {
+                return response.status(error.status).send({ error: true, message: error.message });
+            }
+            return response.end();
+        }
+        if (timedOut || controller.signal.aborted || error?.name === 'AbortError' || error?.cause?.name === 'AbortError') {
+            if (!response.headersSent) {
+                return response.status(504).send({ error: true, message: 'Request timed out while fetching models.' });
+            }
+            return response.end();
+        }
+        console.warn(
+            '[probe-models] Upstream fetch error:',
+            error instanceof Error ? redactError(error) : redactText(error),
+        );
+        if (!response.headersSent) {
+            return response.status(502).send({ error: true, message: 'Failed to reach upstream models endpoint.' });
+        }
+        return response.end();
+    } finally {
+        clearTimeout(timeout);
+        response.off('close', onResponseClose);
+        try { ephemeralProxyAgent?.destroy?.(); } catch { /* ignore */ }
     }
 });
 

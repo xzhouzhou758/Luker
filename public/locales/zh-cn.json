@@ -8850,5 +8850,20 @@
     "Chat completion preset": "对话补全预设",
     "xAI (Grok)": "xAI（Grok）",
     "Not present": "没有",
-    "Last run": "上次运行"
+    "Last run": "上次运行",
+    "Failed to apply profile.": "应用连接配置失败。",
+    "Unsupported provider: ${0}": "不支持的接口类型：${0}",
+    "API URL is required for OpenAI-compatible provider.": "OpenAI 兼容 / 中转站必须填写接口地址（Base URL）。",
+    "Invalid API URL. Please include http:// or https://.": "接口地址格式无效，请以 http:// 或 https:// 开头。",
+    "Failed to store API key in server secret store.": "API 密钥写入服务端密钥库失败。",
+    "Profile ID is required.": "请提供要删除的配置 ID。",
+    "Please select a provider first.": "请先选择接口类型。",
+    "API URL is required for this provider.": "该接口类型必须填写接口地址（Base URL）。",
+    "API key is required to fetch models.": "拉取模型列表需要先填写 API 密钥。",
+    "Authentication failed. Please check your API key.": "鉴权失败，请检查 API 密钥是否正确。",
+    "Models endpoint not found (404). Please check your API URL.": "未找到模型列表接口（404），请检查接口地址是否正确。",
+    "Fetching models timed out. Please check your network or API URL.": "拉取模型超时，请检查网络连接或接口地址。",
+    "Failed to fetch models (HTTP ${0}).": "拉取模型失败（HTTP ${0}）。",
+    "Network error while fetching models.": "拉取模型时发生网络错误，请稍后重试。",
+    "Model list is not supported for this provider.": "该接口类型不支持自动拉取模型列表，请手动输入模型名称。"
 }

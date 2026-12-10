@@ -8850,5 +8850,20 @@
     "Chat completion preset": "對話補全預設",
     "xAI (Grok)": "xAI（Grok）",
     "Not present": "沒有",
-    "Last run": "上次執行"
+    "Last run": "上次執行",
+    "Failed to apply profile.": "套用連線設定檔失敗。",
+    "Unsupported provider: ${0}": "不支援的介面類型：${0}",
+    "API URL is required for OpenAI-compatible provider.": "OpenAI 相容 / 中繼站必須填寫介面位址（Base URL）。",
+    "Invalid API URL. Please include http:// or https://.": "介面位址格式無效，請以 http:// 或 https:// 開頭。",
+    "Failed to store API key in server secret store.": "API 金鑰寫入伺服器金鑰庫失敗。",
+    "Profile ID is required.": "請提供要刪除的設定檔 ID。",
+    "Please select a provider first.": "請先選擇介面類型。",
+    "API URL is required for this provider.": "此介面類型必須填寫介面位址（Base URL）。",
+    "API key is required to fetch models.": "取得模型清單需要先填寫 API 金鑰。",
+    "Authentication failed. Please check your API key.": "驗證失敗，請檢查 API 金鑰是否正確。",
+    "Models endpoint not found (404). Please check your API URL.": "找不到模型清單介面（404），請檢查介面位址是否正確。",
+    "Fetching models timed out. Please check your network or API URL.": "取得模型清單逾時，請檢查網路連線或介面位址。",
+    "Failed to fetch models (HTTP ${0}).": "取得模型清單失敗（HTTP ${0}）。",
+    "Network error while fetching models.": "取得模型清單時發生網路錯誤，請稍後重試。",
+    "Model list is not supported for this provider.": "此介面類型不支援自動取得模型清單，請手動輸入模型名稱。"
 }

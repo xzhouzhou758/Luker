@@ -11,6 +11,7 @@ import { joinReasoningDetailsText } from '../../lib/reasoning-details.js';
 import { readMaster, resolveText } from '../../lens-shared/settings-schema/core.js';
 import { i18n, i18nFormat } from './i18n.js';
 import { askSystemPrompt } from './model/ask.js';
+import { testSimpleConnections } from './model/connection-test.js';
 import { buildBudget } from './model/budget.js';
 import { SourceError } from '../../lens-shared/model/errors.js';
 import { listLukerDocs, readLukerDoc } from '../../iteration-library/tools/ctx-and-docs-discovery.js';
@@ -21,12 +22,15 @@ import { runRules } from './model/suggest.js';
 import { defaultRegistry } from './registry.js';
 import {
     applyModule,
+    clearAiSlotsReferencing,
     describeModules,
     hasRunPanelProducer,
+    listAiSlots,
     listFeatureSwitches,
     moduleAlerts,
     setFunctionCalling as setCoreFunctionCalling,
     toggleFeatureSwitch,
+    writeAiSlot,
 } from './model/modules.js';
 
 function persistAndNotify(ctx, registry = defaultRegistry) {
@@ -1713,6 +1717,231 @@ function getConnectionManagerApi(ctx = getContext()) {
     return api && typeof api === 'object' ? api : null;
 }
 
+/** 读取插头连接配置快照（含对话 / 向量嵌入 / 重排三类配置，绝不暴露明文密钥）。 */
+export function getApiConnectionsState(ctx = getContext()) {
+    const api = getConnectionManagerApi(ctx);
+    if (typeof api?.getState === 'function') {
+        try {
+            const raw = api.getState() || {};
+            return {
+                available: true,
+                selectedProfileId: String(raw.selectedProfileId || ''),
+                auxiliaryProfile: String(raw.auxiliaryProfile || ''),
+                auxiliaryPreset: String(raw.auxiliaryPreset || ''),
+                profiles: Array.isArray(raw.profiles) ? raw.profiles : [],
+                embedProfiles: Array.isArray(raw.embedProfiles) ? raw.embedProfiles : [],
+                rerankProfiles: Array.isArray(raw.rerankProfiles) ? raw.rerankProfiles : [],
+            };
+        } catch (err) {
+            console.warn('[workbench] connection-manager getState failed:', err);
+        }
+    }
+    return {
+        available: false,
+        selectedProfileId: '',
+        auxiliaryProfile: '',
+        auxiliaryPreset: '',
+        profiles: [],
+        embedProfiles: [],
+        rerankProfiles: [],
+    };
+}
+
+/** 通过服务端代理拉取远端可用模型列表（支持未保存临时 Key 或已有配置 ID，绝不落盘或打印密钥）。 */
+export async function fetchApiModels(payload = {}, ctx = getContext()) {
+    const api = getConnectionManagerApi(ctx);
+    if (typeof api?.fetchModels !== 'function') {
+        return { ok: false, error: i18n('Connection Manager is not available yet') };
+    }
+    try {
+        const res = await api.fetchModels(payload);
+        if (res && typeof res === 'object') {
+            if (res.ok) {
+                return { ok: true, models: Array.isArray(res.models) ? res.models.map(String).filter(Boolean) : [] };
+            }
+            return { ok: false, error: String(res.error || i18n('Failed to fetch models')) };
+        }
+        return { ok: false, error: i18n('Failed to fetch models') };
+    } catch (err) {
+        return { ok: false, error: String(err?.message || err || i18n('Failed to fetch models')) };
+    }
+}
+
+/** 切换顶栏插头主聊天 API 连接配置并刷新工作台注册表。 */
+export async function selectMainApiProfile(idOrName, ctx = getContext(), registry = defaultRegistry) {
+    const api = getConnectionManagerApi(ctx);
+    if (typeof api?.selectMainProfile !== 'function') {
+        return { ok: false, error: i18n('Connection Manager is not available yet') };
+    }
+    const res = await api.selectMainProfile(String(idOrName ?? ''));
+    registry?.notify?.();
+    if (res && typeof res === 'object' && 'ok' in res) return res;
+    return { ok: res !== false };
+}
+
+/** 更新全局后台打杂 API 与覆写预设并同步顶栏插头。 */
+export async function setAuxiliaryApiConfig({ profileName, presetName } = {}, ctx = getContext(), registry = defaultRegistry) {
+    const api = getConnectionManagerApi(ctx);
+    if (typeof api?.setAuxiliaryConfig === 'function') {
+        const payload = {};
+        if (profileName !== undefined) payload.profileName = String(profileName ?? '');
+        if (presetName !== undefined) payload.presetName = String(presetName ?? '');
+        const res = await api.setAuxiliaryConfig(payload);
+        registry?.notify?.();
+        if (res && typeof res === 'object' && 'ok' in res) return res;
+        return { ok: res !== false };
+    }
+    return { ok: false, error: i18n('Connection Manager is not available yet') };
+}
+
+/** 在顶栏插头中快速新建对话 / 向量嵌入 / 重排 API 连接并同步到插头。 */
+export async function createQuickApiProfile(payload, ctx = getContext(), registry = defaultRegistry) {
+    const api = getConnectionManagerApi(ctx);
+    if (typeof api?.createQuickProfile !== 'function') {
+        return { ok: false, error: i18n('Connection Manager is not available yet') };
+    }
+    const res = await api.createQuickProfile(payload);
+    if (res?.ok) {
+        registry?.notify?.();
+    }
+    return res || { ok: false, error: i18n('Failed to save API connection') };
+}
+
+/** 删除顶栏插头中的指定 API 连接配置并同步清理引用（含名称/ID 双匹配、全部 chat/embed/rerank 槽位及 workbench.ai）。 */
+export async function deleteApiProfile(profileId, ctx = getContext(), registry = defaultRegistry) {
+    const api = getConnectionManagerApi(ctx);
+    if (typeof api?.deleteProfile !== 'function') {
+        return { ok: false, error: i18n('Connection Manager is not available yet') };
+    }
+    const idStr = String(profileId || '').trim();
+    const needles = new Set([idStr].filter(Boolean));
+    try {
+        const st = api.getState?.() || {};
+        const allProfiles = [
+            ...(Array.isArray(st.profiles) ? st.profiles : []),
+            ...(Array.isArray(st.embedProfiles) ? st.embedProfiles : []),
+            ...(Array.isArray(st.rerankProfiles) ? st.rerankProfiles : []),
+        ];
+        for (const p of allProfiles) {
+            const pid = String(p?.id || '').trim();
+            const pname = String(p?.name || '').trim();
+            if (idStr && (pid === idStr || pname === idStr)) {
+                if (pid) needles.add(pid);
+                if (pname) needles.add(pname);
+            }
+        }
+    } catch { /* ignore state read errors before delete */ }
+
+    const res = await api.deleteProfile(idStr);
+    if (res !== false && res?.ok !== false) {
+        let cleared = await clearAiSlotsReferencing([...needles], registry);
+        const wbAi = ctx?.extensionSettings?.workbench?.ai;
+        if (wbAi && typeof wbAi === 'object' && !Array.isArray(wbAi)) {
+            const clearConnInBag = (bag) => {
+                if (!bag || typeof bag !== 'object' || Array.isArray(bag)) return;
+                for (const [k, slotObj] of Object.entries(bag)) {
+                    if (!slotObj || typeof slotObj !== 'object' || Array.isArray(slotObj)) continue;
+                    const conn = String(slotObj.connection || '').trim();
+                    if (conn && needles.has(conn)) {
+                        slotObj.connection = '';
+                        cleared++;
+                    }
+                    if (k === 'targets') clearConnInBag(slotObj);
+                }
+            };
+            clearConnInBag(wbAi);
+        }
+        if (cleared > 0) {
+            persistAndNotify(ctx, registry);
+        } else {
+            registry?.notify?.();
+        }
+    }
+    if (res && typeof res === 'object' && 'ok' in res) return res;
+    return { ok: res !== false };
+}
+
+function ensureSettingObj(parent, key) {
+    if (!parent[key] || typeof parent[key] !== 'object' || Array.isArray(parent[key])) {
+        parent[key] = {};
+    }
+    return parent[key];
+}
+
+/** 工作台自己的 AI 槽位（问答与高级版 AI 改写）。 */
+const WORKBENCH_AI_SLOT = 'workbenchAi';
+
+/**
+ * 「分开设置各功能后台模型与预设」：开关、各扩展声明的 AI 槽位（hooks.aiSlots）以及工作台自己的槽位。
+ * overrides / presetOverrides 按槽位 id 给出当前值。
+ */
+export function readSplitAuxiliaryModels(ctx = getContext(), registry = defaultRegistry) {
+    const wb = ctx?.extensionSettings?.workbench || {};
+    const slots = listAiSlots(registry);
+    const overrides = {};
+    const presetOverrides = {};
+    for (const slot of slots) {
+        if (slot.connection) overrides[slot.id] = slot.connection.value;
+        if (slot.preset) presetOverrides[slot.id] = slot.preset.value;
+    }
+    overrides[WORKBENCH_AI_SLOT] = String(wb.ai?.default?.connection || '').trim();
+    presetOverrides[WORKBENCH_AI_SLOT] = String(wb.ai?.default?.preset || '').trim();
+    const overrideCount = Object.values(overrides).filter(Boolean).length;
+    const presetOverrideCount = Object.values(presetOverrides).filter(Boolean).length;
+    const hasAnyOverride = overrideCount > 0 || presetOverrideCount > 0;
+    const storedFlag = typeof wb.splitAuxiliaryModels === 'boolean' ? wb.splitAuxiliaryModels : null;
+    return {
+        splitEnabled: storedFlag === null ? hasAnyOverride : storedFlag,
+        hasAnyOverride,
+        overrideCount,
+        presetOverrideCount,
+        overrides,
+        presetOverrides,
+        slots,
+    };
+}
+
+/** 切换「分开设置各功能后台模型」开关并持久化到工作台自己的设置。 */
+export function setSplitAuxiliaryEnabled(enabled, ctx = getContext(), registry = defaultRegistry) {
+    if (!ctx?.extensionSettings || typeof ctx.extensionSettings !== 'object') return false;
+    const wb = ensureSettingObj(ctx.extensionSettings, 'workbench');
+    wb.splitAuxiliaryModels = Boolean(enabled);
+    persistAndNotify(ctx, registry);
+    return true;
+}
+
+function writeWorkbenchAiDefault(ctx, field, value) {
+    const wb = ensureSettingObj(ctx.extensionSettings, 'workbench');
+    const ai = ensureSettingObj(wb, 'ai');
+    ensureSettingObj(ai, 'default')[field] = value;
+}
+
+/** 写入某个功能槽位的后台模型（连接配置），经由该扩展声明的 store。 */
+export async function updateSplitAuxiliaryModel(slot, value, ctx = getContext(), registry = defaultRegistry) {
+    if (!ctx?.extensionSettings || typeof ctx.extensionSettings !== 'object') return false;
+    const next = String(value || '').trim();
+    if (slot === WORKBENCH_AI_SLOT) {
+        writeWorkbenchAiDefault(ctx, 'connection', next);
+    } else if (!(await writeAiSlot(slot, 'connection', next, registry))) {
+        return false;
+    }
+    persistAndNotify(ctx, registry);
+    return true;
+}
+
+/** 写入某个功能槽位的后台预设（留空即跟随全局 / 内置默认）。 */
+export async function updateSplitAuxiliaryPreset(slot, value, ctx = getContext(), registry = defaultRegistry) {
+    if (!ctx?.extensionSettings || typeof ctx.extensionSettings !== 'object') return false;
+    const next = String(value || '').trim();
+    if (slot === WORKBENCH_AI_SLOT) {
+        writeWorkbenchAiDefault(ctx, 'preset', next);
+    } else if (!(await writeAiSlot(slot, 'preset', next, registry))) {
+        return false;
+    }
+    persistAndNotify(ctx, registry);
+    return true;
+}
+
 /** 展开顶栏「插头（API 连接）」高级抽屉面板。 */
 export function openPlugDrawer(ctx = getContext()) {
     const api = getConnectionManagerApi(ctx);
@@ -1755,6 +1984,16 @@ export function createLukerSource(registry = defaultRegistry) {
         hasEnabledRunPanelProducer: () => hasEnabledRunPanelProducer(registry),
         openConnectionManagerDrawer: () => openConnectionManagerDrawer(),
         openPlugDrawer: () => openPlugDrawer(),
+        getApiConnectionsState: () => getApiConnectionsState(),
+        fetchApiModels: (payload) => fetchApiModels(payload),
+        selectMainApiProfile: (idOrName) => selectMainApiProfile(idOrName, getContext(), registry),
+        setAuxiliaryApiConfig: (patch) => setAuxiliaryApiConfig(patch, getContext(), registry),
+        createQuickApiProfile: (payload) => createQuickApiProfile(payload, getContext(), registry),
+        deleteApiProfile: (id) => deleteApiProfile(id, getContext(), registry),
+        readSplitAuxiliaryModels: () => readSplitAuxiliaryModels(getContext(), registry),
+        setSplitAuxiliaryEnabled: (enabled) => setSplitAuxiliaryEnabled(enabled, getContext(), registry),
+        updateSplitAuxiliaryModel: (slot, val) => updateSplitAuxiliaryModel(slot, val, getContext(), registry),
+        updateSplitAuxiliaryPreset: (slot, val) => updateSplitAuxiliaryPreset(slot, val, getContext(), registry),
         describeModules: () => describeModules(registry),
         applyModuleTier: async (id, tierId) => {
             const ctx = getContext();
@@ -1765,5 +2004,6 @@ export function createLukerSource(registry = defaultRegistry) {
         moduleAlerts: (id) => moduleAlerts(id, registry),
         readSimpleControls: () => readSimpleControls(),
         setFunctionCalling: (enabled) => setFunctionCalling(enabled, getContext(), registry),
+        testSimpleConnections: () => testSimpleConnections(getContext()),
     };
 }

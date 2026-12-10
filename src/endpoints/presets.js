@@ -9,6 +9,8 @@ import { assertSafeRepoName } from '../storage/name-validation.js';
 
 import { getDefaultPresetFile, getDefaultPresets } from './content-manager.js';
 import { sendJsonResource, sendResourceReadError } from '../http-resource-cache.js';
+import { redactError } from '../util/redact.js';
+import { fetchPresetFromRemoteUrl, PresetUrlImportError } from './preset-url-import.js';
 
 export const router = express.Router();
 
@@ -454,5 +456,47 @@ router.post('/restore', function (request, response) {
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
+    }
+});
+
+router.post('/import-url', async function (request, response) {
+    const rawUrl = typeof request.body?.url === 'string' ? request.body.url : '';
+    const clientAbort = new AbortController();
+    const onClose = () => {
+        if (!response.writableEnded) {
+            clientAbort.abort();
+        }
+    };
+    response.on('close', onClose);
+    try {
+        const result = await fetchPresetFromRemoteUrl(rawUrl, { signal: clientAbort.signal });
+        if (clientAbort.signal.aborted || response.writableEnded) {
+            return;
+        }
+        return response.send({
+            ok: true,
+            suggestedName: result.suggestedName,
+            resolvedUrl: result.resolvedUrl,
+            preset: result.preset,
+        });
+    } catch (error) {
+        if (clientAbort.signal.aborted || response.writableEnded) {
+            return;
+        }
+        if (error instanceof PresetUrlImportError) {
+            return response.status(error.status).send({
+                ok: false,
+                code: error.code,
+                error: error.message,
+            });
+        }
+        console.error('Error importing preset from URL:', redactError(error));
+        return response.status(500).send({
+            ok: false,
+            code: 'internal_error',
+            error: 'Failed to fetch preset from URL.',
+        });
+    } finally {
+        response.off('close', onClose);
     }
 });

@@ -23,22 +23,60 @@ export function guardedLanFetch(owner, network) {
  * @typedef {{ owner: import('./pipeline/sync-hooks.js').SyncOwner, enableAccounts: boolean, allowPrivateAddressesForUsers?: boolean, network?: NetworkFixtureOptions }} SyncNetworkOptions
  */
 
-const PRIVATE_RANGES = [
-    '0.0.0.0/32', '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12',
-    '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10',
-    '::/128', '::1/128', 'fc00::/7', 'fe80::/10',
+const IPV4_MAPPED_PREFIX = ipaddr.parseCIDR('::ffff:0:0/96');
+const DOTTED_IPV4_MAPPED_RE = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)/i;
+
+const EXTRA_PROHIBITED_RANGES = [
+    '0.0.0.0/8',
+    '10.0.0.0/8',
+    '100.64.0.0/10',
+    '127.0.0.0/8',
+    '169.254.0.0/16',
+    '172.16.0.0/12',
+    '192.168.0.0/16',
+    '224.0.0.0/4',
+    '240.0.0.0/4',
+    '255.255.255.255/32',
+    '::/96',
+    '::1/128',
+    '64:ff9b::/96',
+    '64:ff9b:1::/48',
+    '100::/64',
+    '2002::/16',
+    'fc00::/7',
+    'fe80::/10',
+    'ff00::/8',
 ].map(range => ipaddr.parseCIDR(range));
 
 /**
- * Invalid addresses fail closed as well.
+ * Allows only globally routable unicast addresses; invalid, private, loopback,
+ * link-local, multicast, broadcast, reserved, and IPv4-translation ranges
+ * (NAT64, 6to4, IPv4-compatible) fail closed.
  * @param {string} address
  * @returns {boolean}
  */
 export function isProhibitedSyncAddress(address) {
-    if (!net.isIP(address)) return true;
-    let parsed = ipaddr.parse(address);
-    if (parsed.kind() === 'ipv6' && parsed.isIPv4MappedAddress()) parsed = parsed.toIPv4Address();
-    return PRIVATE_RANGES.some(([range, bits]) => range.kind() === parsed.kind() && parsed.match(range, bits));
+    if (typeof address !== 'string' || address.includes('%')) return true;
+    const family = net.isIP(address);
+    if (!family) return true;
+    // ipaddr.js rewrites dotted IPv4-compatible literals like `::8.8.8.8` into
+    // `::ffff:808:808` during parsing; reject non-mapped dotted IPv6 upfront.
+    if (family === 6 && address.includes('.') && !DOTTED_IPV4_MAPPED_RE.test(address)) {
+        return true;
+    }
+    let parsed;
+    try {
+        parsed = ipaddr.parse(address);
+    } catch {
+        return true;
+    }
+    if (parsed.kind() === 'ipv6' && parsed.match(IPV4_MAPPED_PREFIX)) {
+        parsed = parsed.toIPv4Address();
+    }
+    if (parsed.range() !== 'unicast') {
+        return true;
+    }
+    return EXTRA_PROHIBITED_RANGES.some(([range, bits]) => range.kind() === parsed.kind() && parsed.match(range, bits));
 }
 
 async function resolveFamily(hostname, resolve, family) {
