@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// 工作台「API 设置与功能预设」页（进阶版与简易版共用）：
+// 工作台「API 设置与功能预设」页（简易版与进阶版共用）：
 //   1. 快速指派（主聊天 API + 统一后台辅助 API + 拒答覆写预设 + 可选「分开设置各功能后台模型（含记忆图嵌入 / 重排）」）
 //   2. 已有 API 列表（对话 / 向量嵌入 / 重排三类清晰区分）+ 内嵌「+ 添加新 API」表单（支持一键「拉取模型」与快选）
 //   3. 功能预设：把 Luker 内置预设导入到预设库（见 ./feature-presets.js）
@@ -10,7 +10,7 @@ import { i18n, i18nFormat } from '../i18n.js';
 import { h, put, clear } from '../../../lens-shared/util.js';
 import { switchControl } from '../../../lens-shared/ui.js';
 import { icon } from '../icons.js';
-import { button, helpButton, link, pillTag, select, segmented } from '../ui/components.js';
+import { button, helpButton, link, pillTag, select, segmented, simpleNavBar } from '../ui/components.js';
 import { BUILTIN_PRESET_REFS, isBuiltinPresetRef } from '../../../lib/builtin-presets.js';
 import { createFeaturePresetsSection } from './feature-presets.js';
 
@@ -401,7 +401,9 @@ export function createApiSettingsPage(app, { embed = '', featurePresets = {} } =
 
     function paintTopNav() {
         clear(topNavHost);
-        topNavHost.hidden = true;
+        const nav = simpleNavBar(app, 'api');
+        topNavHost.hidden = !nav;
+        if (nav) put(topNavHost, nav);
     }
 
     function buildSplitSection(state, split, presetNames = []) {

@@ -6,11 +6,12 @@
 //   - 安全挂载角色卡与世界书原生面板的「AI 帮改」直达按钮。
 // 核心代码不导入本扩展的任何文件。
 
-import { i18n } from './i18n.js';
+import { i18n, i18nFormat } from './i18n.js';
 import { createWorkbenchApi } from './api.js';
 import { defaultRegistry, getEntryMode, notify, setCollapseHandler, setOpenHandler, subscribe } from './registry.js';
 import { ensureWorkbenchStyles, mountWorkbench } from './app.js';
 import { registerBuiltinTargets } from './targets/index.js';
+import { probeFreshAccount, seedDefaultBundleIfFresh, syncCardProfileOnSwitch } from './model/simple-state.js';
 
 const MENU_ID = 'luker_workbench_wand_item';
 const TOPBAR_HOLDER_ID = 'workbench_topbar_holder';
@@ -28,6 +29,8 @@ let unsubRegistry = null;
 let keydownBound = false;
 let unregisterBuiltinTargets = null;
 let syncingEntry = false;
+let boundChatChanged = null;
+let freshAccountProbe = null;
 
 function workbenchSettings() {
     const ext = getContext()?.extensionSettings || {};
@@ -252,6 +255,11 @@ export function activate() {
     if (!ctx) return;
 
     const { eventSource, eventTypes } = ctx;
+    // 第一件事：取样「新账号」特征（必须早于任何扩展写入默认值）
+    freshAccountProbe = probeFreshAccount(ctx.extensionSettings, {
+        remember: true,
+        settingsReady: ctx.settingsReady !== false,
+    });
     ctx.registerExtensionApi?.('workbench', createWorkbenchApi(defaultRegistry));
 
     initialized = true;
@@ -270,10 +278,40 @@ export function activate() {
     syncEntrySurfaces();
 
     if (eventSource && eventTypes?.APP_READY) {
-        boundAppReady = () => {
+        boundAppReady = async () => {
+            const liveCtx = getContext();
+            try {
+                // 判定用的是 activate 时取到的启动快照；此时各扩展已注册声明，可读取各自的 wasConfiguredAtStartup
+                if (await seedDefaultBundleIfFresh(liveCtx, freshAccountProbe)) notify();
+            } catch (err) {
+                console.error('[workbench] failed to apply the default setup for a new account', err);
+            }
+            try {
+                // 刷新后停在欢迎首页（未触发 CHAT_CHANGED）时，对齐当前无卡状态回全局方案
+                if ((await syncCardProfileOnSwitch(liveCtx)).switched) notify();
+            } catch (err) {
+                console.error('[workbench] failed to align per-card setup on ready', err);
+            }
             syncEntrySurfaces();
         };
         eventSource.on(eventTypes.APP_READY, boundAppReady);
+    }
+    if (eventSource && eventTypes?.CHAT_CHANGED) {
+        boundChatChanged = async () => {
+            try {
+                const res = await syncCardProfileOnSwitch(getContext());
+                if (res.switched) {
+                    notify();
+                    const msg = res.to === 'card'
+                        ? i18nFormat('Switched to the setup remembered for "${0}"', res.name)
+                        : i18n('Switched back to the shared setup');
+                    globalThis.toastr?.info?.(msg, i18n('Simple Home'));
+                }
+            } catch (err) {
+                console.error('[workbench] failed to switch the per-card setup', err);
+            }
+        };
+        eventSource.on(eventTypes.CHAT_CHANGED, boundChatChanged);
     }
     if (eventSource && eventTypes?.SETTINGS_UPDATED) {
         boundSettingsUpdated = () => {
@@ -294,6 +332,11 @@ export function resetWorkbenchForTest() {
         ctx.eventSource.off?.(ctx.eventTypes.SETTINGS_UPDATED, boundSettingsUpdated);
     }
     boundSettingsUpdated = null;
+    if (boundChatChanged && ctx?.eventSource && ctx?.eventTypes?.CHAT_CHANGED) {
+        ctx.eventSource.off?.(ctx.eventTypes.CHAT_CHANGED, boundChatChanged);
+    }
+    boundChatChanged = null;
+    freshAccountProbe = null;
     unsubRegistry?.();
     unsubRegistry = null;
     if (typeof document !== 'undefined' && keydownBound) {

@@ -11,9 +11,12 @@ import { button, dot } from './ui/components.js';
 import { createWindow } from './ui/window.js';
 import { loadPrefs, savePrefs } from '../../lens-shared/prefs.js';
 import { createHistory } from './model/history.js';
+import { ASK_UNDO_KIND, executeAskActions, undoAskActionData } from './model/ask-actions.js';
+import { DEFAULT_BUNDLE_ID } from './model/simple-state.js';
 import { defaultRegistry } from './registry.js';
 import { createLukerSource } from './source-luker.js';
 import { createHomePage } from './pages/home.js';
+import { createSimpleHomePage } from './pages/simple-home.js';
 import { createAskPage } from './pages/ask.js';
 import { createIteratePage } from './pages/iterate.js';
 import { createHistoryPage } from './pages/history.js';
@@ -34,6 +37,7 @@ const CORE_PAGES = [
 const API_PAGE = { id: 'api', label: () => i18n('API & Presets'), fullLabel: () => i18n('API & Feature Presets'), iconName: 'plug' };
 const FOOTER_PAGE = { id: 'settings', label: () => i18n('Settings'), iconName: 'gear' };
 const PLUGINS_PAGE = { id: 'plugins', label: () => i18n('Extensions'), fullLabel: () => i18n('Extension settings'), iconName: 'list' };
+const SIMPLE_SHELL_PAGES = new Set(['simple', 'ask', 'hist', 'api']);
 
 export function ensureWorkbenchStyles(doc = globalThis.document, onLoad = null) {
     if (!doc?.head) return;
@@ -55,6 +59,7 @@ function detectTheme() {
 }
 
 const DEFAULT_PAGE_FACTORIES = {
+    simple: createSimpleHomePage,
     home: createHomePage,
     ask: createAskPage,
     ai: createIteratePage,
@@ -86,9 +91,9 @@ export function mountWorkbench({
     const activeSource = source || createLukerSource(registry);
     const prefs = loadPrefs();
     let theme = prefs.theme === 'light' || prefs.theme === 'dark' ? prefs.theme : detectTheme();
-    const isKnownCore = (id) => id === API_PAGE.id || id === PLUGINS_PAGE.id || CORE_PAGES.some(p => p.id === id) || id === FOOTER_PAGE.id;
-    let lastAdvancedTab = prefs.page && isKnownCore(prefs.page) ? prefs.page : 'home';
-    let activeTab = lastAdvancedTab;
+    const isKnownCore = (id) => id === 'simple' || id === API_PAGE.id || id === PLUGINS_PAGE.id || CORE_PAGES.some(p => p.id === id) || id === FOOTER_PAGE.id;
+    let lastAdvancedTab = prefs.page && prefs.page !== 'simple' && isKnownCore(prefs.page) ? prefs.page : 'home';
+    let activeTab = registry.getUiMode() === 'simple' ? 'simple' : lastAdvancedTab;
     let snapshot = null;
     let settings = activeSource.readSettings?.() || {};
     let suggestions = [];
@@ -201,7 +206,9 @@ export function mountWorkbench({
         startCollapsed,
         pillVisible: () => resolvePillVisible(),
         uiMode: () => registry.getUiMode(),
-        onUiModeChange: null,
+        onUiModeChange: (nextMode) => {
+            registry.setUiMode(nextMode);
+        },
         onExpand: () => {
             if (!shown) {
                 shown = true;
@@ -242,7 +249,12 @@ export function mountWorkbench({
     put(win.layer, toast);
 
     const storage = activeSource.historyStorage?.() ?? null;
-    const history = createHistory(storage);
+    const getLiveCtx = () => globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+    const history = createHistory(storage, {
+        undoHandlers: {
+            [ASK_UNDO_KIND]: (data) => undoAskActionData(data, getLiveCtx(), { registry }),
+        },
+    });
     const backups = null;
     const workspaceViews = new Map();
     let exclusiveWriteBusy = false;
@@ -299,10 +311,43 @@ export function mountWorkbench({
             async () => (await activeSource.toggleQuickFeature?.(id, enabled)) ?? false,
             false,
         ),
+        applySimplePreset: (id) => runGuardedWrite(async () => {
+            backups?.ensureAutoBackup?.({ reason: i18n('Before switching preset bundle') });
+            return (await activeSource.applySimplePreset?.(id)) ?? null;
+        }, null),
+        matchSimplePreset: () => activeSource.matchSimplePreset?.() || '',
+        /** 「回到推荐设置」：先切到「长剧情防遗忘」并把其余模块恢复为干净默认值，写入可撤回的改动记录。 */
+        async restoreRecommended() {
+            const run = await app.runExclusiveWrite(async () => {
+                const ctx = getLiveCtx();
+                if (!ctx) throw new Error(i18n('Luker context is unavailable'));
+                backups?.ensureAutoBackup?.({ reason: i18n('Before going back to the recommended setup') });
+                const res = await executeAskActions([{ kind: 'apply_bundle', bundle_id: DEFAULT_BUNDLE_ID }], ctx, { registry });
+                const changed = Array.isArray(res.undoData?.records) && res.undoData.records.length > 0;
+                const id = history.record({
+                    ws: 'memory',
+                    title: i18n('Back to recommended setup'),
+                    lines: res.appliedLines,
+                    from: i18n('Backups & History'),
+                    ...(changed ? { undoKind: res.undoKind, undoData: res.undoData } : {}),
+                });
+                return { id, changed };
+            });
+            if (run.busy) return null;
+            return run.value;
+        },
+        setupHealth: () => activeSource.checkSimpleSetupHealth?.() || null,
+        testSimpleConnections: () => activeSource.testSimpleConnections?.() ?? Promise.resolve(null),
+        readCardBinding: () => activeSource.readCardBinding?.() || { avatar: '', name: '', bound: false },
+        bindCurrentCard: () => runGuardedWrite(async () => activeSource.bindCurrentCard?.() ?? false, false),
+        unbindCurrentCard: () => runGuardedWrite(async () => (await activeSource.unbindCurrentCard?.()) ?? false, false),
+        isWizardDone: () => activeSource.isWizardDone?.() ?? true,
+        markWizardDone: () => activeSource.markWizardDone?.() ?? false,
         /** Quick-tier status of every feature declared via registerSettings, keyed by declaration id. */
         describeModules: () => activeSource.describeModules?.() || {},
         /** Switches one feature to a tier through its declaration. */
-        applyModuleTier: (id, tierId) => runGuardedWrite(async () => {
+        applyModuleTier: (id, tierId, { backupReason = '' } = {}) => runGuardedWrite(async () => {
+            if (backupReason) backups?.ensureAutoBackup?.({ reason: backupReason });
             return (await activeSource.applyModuleTier?.(id, tierId)) ?? false;
         }, false),
         moduleAlerts: (id) => activeSource.moduleAlerts?.(id) || [],
@@ -321,7 +366,6 @@ export function mountWorkbench({
             win.collapse();
             return activeSource.openPlugDrawer?.() ?? activeSource.openConnectionManagerDrawer?.() ?? false;
         },
-        testSimpleConnections: () => activeSource.testSimpleConnections?.() ?? Promise.resolve(null),
         getApiConnectionsState: () => activeSource.getApiConnectionsState?.() || {
             available: false,
             selectedProfileId: '',
@@ -405,11 +449,21 @@ export function mountWorkbench({
             return showPage(opts);
         },
         open(opts = {}) {
+            const prevTab = activeTab;
             const target = resolveNavigationTarget(opts);
-            const nextChrome = opts?.chrome === 'focused' ? 'focused' : 'full';
+            const autoFocusInSimple = registry.getUiMode() === 'simple'
+                && !opts?.chrome
+                && !SIMPLE_SHELL_PAGES.has(target);
+            const nextChrome = opts?.chrome === 'focused' || autoFocusInSimple ? 'focused' : 'full';
             chrome = nextChrome;
             if (opts && Object.hasOwn(opts, 'returnTo')) {
                 returnTo = opts.returnTo || null;
+            } else if (autoFocusInSimple) {
+                const backPage = SIMPLE_SHELL_PAGES.has(prevTab) ? prevTab : 'simple';
+                returnTo = {
+                    label: i18n('Back'),
+                    onReturn: () => { void app.open({ page: backPage, chrome: 'full' }); },
+                };
             } else if (nextChrome === 'full') {
                 returnTo = null;
             }
@@ -451,6 +505,7 @@ export function mountWorkbench({
     };
 
     const corePages = {
+        simple: buildCorePage({ id: 'simple', label: () => i18n('Simple Home'), iconName: 'home' }),
         home: buildCorePage(CORE_PAGES[0]),
         ask: buildCorePage(CORE_PAGES[1]),
         ai: buildCorePage(CORE_PAGES[2]),
@@ -474,7 +529,10 @@ export function mountWorkbench({
                 return `ws:${reqWs}`;
             }
         }
-        return activeTab;
+        if (registry.getUiMode() === 'simple' && opts?.chrome !== 'focused') {
+            return 'simple';
+        }
+        return activeTab === 'simple' ? lastAdvancedTab : activeTab;
     }
 
     function findIterateTargetForWorkspace(wsId) {
@@ -487,12 +545,13 @@ export function mountWorkbench({
 
     function syncTitlebar() {
         const mode = registry.getUiMode();
+        const simpleShell = mode === 'simple' && chrome !== 'focused' && SIMPLE_SHELL_PAGES.has(activeTab);
         win.setChrome(chrome);
-        win.setSimpleShell(false);
+        win.setSimpleShell(simpleShell);
         win.setUiMode(mode);
         win.setReturnTo(returnTo ? { label: returnTo.label || i18n('Back'), onReturn: handleReturn } : null);
         if (chrome !== 'focused') {
-            win.setTitle(i18n('Workbench'));
+            win.setTitle(simpleShell ? i18n('Simple Home') : i18n('Workbench'));
             win.setFocusedActions(null);
             return;
         }
@@ -513,6 +572,22 @@ export function mountWorkbench({
             const wsId = activeTab.slice(3);
             const wsDef = registry.getWorkspaces({ enabledOnly: false }).find(w => w.id === wsId);
             win.setTitle(wsDef?.title || wsId);
+            // 奶人版专注态保持标题栏极简：隐藏极客「AI 迭代」星标与「展开工作台」；若无左上角 returnTo 则提供回奶人版首页按钮
+            if (mode === 'simple') {
+                const homeLabel = i18n('Out-of-the-box presets');
+                const homeBtn = returnTo
+                    ? null
+                    : button(homeLabel, () => {
+                        void app.open({ page: 'simple', chrome: 'full' });
+                    }, {
+                        iconName: 'home',
+                        className: 'is-ghost is-sm wb-focused-btn',
+                        title: homeLabel,
+                        ariaLabel: homeLabel,
+                    });
+                win.setFocusedActions(homeBtn ? [homeBtn] : null);
+                return;
+            }
             const matchTarget = findIterateTargetForWorkspace(wsId);
             const acts = [];
             if (matchTarget) {
@@ -851,6 +926,9 @@ export function mountWorkbench({
         const resolved = nextMode || registry.getUiMode();
         if (resolved === 'advanced' && activeTab === 'simple') {
             activeTab = lastAdvancedTab || 'home';
+            if (shown) showPage();
+        } else if (resolved === 'simple' && chrome !== 'focused' && !SIMPLE_SHELL_PAGES.has(activeTab)) {
+            activeTab = 'simple';
             if (shown) showPage();
         }
         paintRail();

@@ -11,7 +11,17 @@ import { joinReasoningDetailsText } from '../../lib/reasoning-details.js';
 import { readMaster, resolveText } from '../../lens-shared/settings-schema/core.js';
 import { i18n, i18nFormat } from './i18n.js';
 import { askSystemPrompt } from './model/ask.js';
+import { simpleStateSummary } from './model/ask-actions.js';
 import { testSimpleConnections } from './model/connection-test.js';
+import {
+    bindCurrentCard,
+    currentCardAvatar,
+    currentCardName,
+    isCardBound,
+    isWizardDone,
+    markWizardDone,
+    unbindCurrentCard,
+} from './model/simple-state.js';
 import { buildBudget } from './model/budget.js';
 import { SourceError } from '../../lens-shared/model/errors.js';
 import { listLukerDocs, readLukerDoc } from '../../iteration-library/tools/ctx-and-docs-discovery.js';
@@ -20,6 +30,12 @@ import { resolveAiRow } from './model/ai-source.js';
 import { createSessionStore } from './model/sessions.js';
 import { runRules } from './model/suggest.js';
 import { defaultRegistry } from './registry.js';
+import {
+    applySimplePresetBundle,
+    checkSimpleSetupHealth,
+    matchSimplePresetBundle,
+    persistAndNotify,
+} from './simple-presets.js';
 import {
     applyModule,
     clearAiSlotsReferencing,
@@ -32,11 +48,6 @@ import {
     toggleFeatureSwitch,
     writeAiSlot,
 } from './model/modules.js';
-
-function persistAndNotify(ctx, registry = defaultRegistry) {
-    ctx?.saveSettingsDebounced?.();
-    registry?.notify?.();
-}
 
 const resolveDefText = (value) => resolveText(value);
 const readMasterSafe = (def) => readMaster(def);
@@ -97,7 +108,7 @@ function chatInfo(ctx) {
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_SETTINGS = {
-    uiMode: 'advanced',
+    uiMode: 'simple',
     entryMode: 'topbar',
     ai: {
         default: { connection: '', preset: '' },
@@ -108,7 +119,7 @@ export const DEFAULT_SETTINGS = {
     rules: {},
     dismissed: {},
     ask: {
-        allowEdits: false,
+        allowEdits: true,
         sources: { inspector: true, frontLogs: true, serverLogs: true, content: true, plugins: true },
         floors: 2,
         previewBeforeSend: false,
@@ -140,7 +151,7 @@ export function readSettings(ctx = getContext()) {
     const ext = ctx?.extensionSettings || {};
     const raw = ext[SETTINGS_KEY] ?? ext[LEGACY_SETTINGS_KEY];
     const merged = merge(DEFAULT_SETTINGS, raw);
-    merged.uiMode = merged.uiMode === 'simple' ? 'simple' : 'advanced';
+    merged.uiMode = merged.uiMode === 'advanced' ? 'advanced' : 'simple';
     merged.entryMode = normalizeEntryModeFromRaw(raw);
     merged.pill = merged.entryMode === 'pill';
     return merged;
@@ -149,7 +160,7 @@ export function readSettings(ctx = getContext()) {
 export function writeSettings(next, ctx = getContext()) {
     if (!ctx?.extensionSettings) return;
     const copy = clone(next) || {};
-    copy.uiMode = copy.uiMode === 'simple' ? 'simple' : 'advanced';
+    copy.uiMode = copy.uiMode === 'advanced' ? 'advanced' : 'simple';
     if (ENTRY_MODES.has(copy.entryMode)) {
         copy.pill = copy.entryMode === 'pill';
     } else if (copy.pill === false) {
@@ -1588,6 +1599,12 @@ export async function askOverview({
         }
     }
 
+    if (ctx && (effectiveSources.content || effectiveSources.plugins)) {
+        // 与「问问」修改卡片使用同一套识别函数与文案，AI 文字和卡片读的是同一份当前状态
+        const tiers = simpleStateSummary(ctx, registry);
+        if (tiers) raw.功能档位 = tiers;
+    }
+
     if (effectiveSources.plugins && ctx) {
         for (const p of registry.getAskProviders({ enabledOnly: true, ctx })) {
             if (typeof p.getOverview !== 'function') continue;
@@ -1994,6 +2011,8 @@ export function createLukerSource(registry = defaultRegistry) {
         setSplitAuxiliaryEnabled: (enabled) => setSplitAuxiliaryEnabled(enabled, getContext(), registry),
         updateSplitAuxiliaryModel: (slot, val) => updateSplitAuxiliaryModel(slot, val, getContext(), registry),
         updateSplitAuxiliaryPreset: (slot, val) => updateSplitAuxiliaryPreset(slot, val, getContext(), registry),
+        applySimplePreset: (id) => applySimplePresetBundle(id, getContext(), registry),
+        matchSimplePreset: () => matchSimplePresetBundle(getContext(), registry),
         describeModules: () => describeModules(registry),
         applyModuleTier: async (id, tierId) => {
             const ctx = getContext();
@@ -2005,5 +2024,15 @@ export function createLukerSource(registry = defaultRegistry) {
         readSimpleControls: () => readSimpleControls(),
         setFunctionCalling: (enabled) => setFunctionCalling(enabled, getContext(), registry),
         testSimpleConnections: () => testSimpleConnections(getContext()),
+        checkSimpleSetupHealth: () => checkSimpleSetupHealth(getContext(), registry),
+        readCardBinding: () => {
+            const ctx = getContext();
+            const avatar = currentCardAvatar(ctx);
+            return { avatar, name: currentCardName(ctx), bound: isCardBound(ctx, avatar) };
+        },
+        bindCurrentCard: () => bindCurrentCard(getContext(), registry),
+        unbindCurrentCard: () => unbindCurrentCard(getContext(), registry),
+        isWizardDone: () => isWizardDone(getContext()),
+        markWizardDone: () => markWizardDone(getContext()),
     };
 }

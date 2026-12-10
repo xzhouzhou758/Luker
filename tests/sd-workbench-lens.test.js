@@ -1482,5 +1482,18 @@ describe('sd standalone mode fallback and writeFeature preservation', () => {
         const cleanup = initSdLens({ getContext: () => standaloneCtx });
         expect(getSdWorkspace()?.isEnabled?.(standaloneCtx)).toBe(true);
         cleanup();
+
+        const containerSimple = document.createElement('div');
+        document.body.appendChild(containerSimple);
+        const handleSimple = mountSdLens({
+            getContext: () => standaloneCtx,
+            container: containerSimple,
+            hostApp: { toast: jest.fn(), isCompact: () => false, getUiMode: () => 'simple' },
+            opts: {},
+        });
+        await new Promise(r => setTimeout(r, 20));
+        expect(containerSimple.querySelector('[data-sd-nav="presets"]')).not.toBeNull();
+        expect(containerSimple.querySelector('[data-sd-nav="characters"]')).toBeNull();
+        handleSimple.destroy();
     });
 });

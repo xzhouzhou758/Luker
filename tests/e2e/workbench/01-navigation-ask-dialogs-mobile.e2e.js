@@ -114,14 +114,14 @@ test.describe('Workbench navigation, Ask privacy/redaction, overlays, and mobile
         expect(wbApiShape).toEqual({
             sameObject: true,
             apiVersion: 1,
-            defaultUiMode: 'advanced',
+            defaultUiMode: 'simple',
             defaultEntryMode: 'topbar',
             missingMethods: [],
         });
 
         // 1. Entry points: default topbar icon, wand menu, Alt+W shortcut.
         await openWorkbench(page, { via: 'topbar' });
-        await expect(workbenchLayer(page)).toHaveAttribute('data-ui-mode', 'advanced');
+        await expect(workbenchLayer(page)).toHaveAttribute('data-ui-mode', 'simple');
         await closeWorkbench(page);
         await openWorkbench(page, { via: 'wand' });
         await closeWorkbench(page);

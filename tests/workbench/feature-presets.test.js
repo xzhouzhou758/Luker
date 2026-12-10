@@ -17,6 +17,7 @@ import {
     PRESET_IMPORT_SOURCES,
 } from '../../public/scripts/extensions/workbench/pages/feature-presets.js';
 import { createApiSettingsPage } from '../../public/scripts/extensions/workbench/pages/api-settings.js';
+import { simpleNavBar } from '../../public/scripts/extensions/workbench/ui/components.js';
 
 const META_IDS = listBuiltinPresetMetas().map(m => m.id);
 
@@ -417,5 +418,20 @@ describe('API page integration and renamed tab', () => {
         await flush();
         expect(app.source.listAiChoices.mock.calls.length).toBeGreaterThan(before);
         page.destroy();
+    });
+
+    test('simple nav shows the full "API & Feature Presets" label with a compact short label and tooltip', () => {
+        const nav = simpleNavBar({ uiMode: () => 'simple', go: jest.fn() }, 'api');
+        const btns = [...nav.querySelectorAll('.lw-seg-btn')];
+        expect(btns).toHaveLength(4);
+        const apiBtn = btns[3];
+        expect(apiBtn.querySelector('.lw-seg-label').textContent).toBe('API & Feature Presets');
+        expect(apiBtn.querySelector('.lw-seg-label-short').textContent).toBe('API & Presets');
+        expect(apiBtn.classList.contains('has-short-label')).toBe(true);
+        expect(apiBtn.title).toBe('API & Feature Presets');
+        for (const b of btns.slice(0, 3)) {
+            expect(b.querySelector('.lw-seg-label-short')).toBeNull();
+        }
+        expect(simpleNavBar({ uiMode: () => 'advanced' }, 'api')).toBeNull();
     });
 });

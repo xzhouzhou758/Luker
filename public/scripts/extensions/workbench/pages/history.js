@@ -11,6 +11,7 @@ import {
     helpButton,
     iconButton,
     pillTag,
+    simpleNavBar,
 } from '../ui/components.js';
 
 const NAME_KEYS = {
@@ -60,6 +61,8 @@ export function createHistoryPage(app) {
     let resettingRecommended = false;
     let subPainted = false;
     const expandedHistoryIds = new Set();
+
+    const isSimpleMode = () => (typeof app.uiMode === 'function' ? app.uiMode() === 'simple' : false);
 
     function safePaint() {
         if (el.isConnected) paint();
@@ -326,8 +329,9 @@ export function createHistoryPage(app) {
     function paint() {
         clear(el);
         const allRecords = app.history.list();
+        const simple = isSimpleMode();
         const filterEntries = buildFilterEntries(allRecords);
-        if (filter && !filterEntries.some(([k]) => k === filter)) {
+        if (simple || (filter && !filterEntries.some(([k]) => k === filter))) {
             filter = '';
         }
         const list = allRecords.filter(e => !filter || e.ws === filter);
@@ -335,16 +339,22 @@ export function createHistoryPage(app) {
 
         put(
             el,
+            simpleNavBar(app, 'hist'),
             renderBackupsSection(),
             h('section', { class: 'wb-hist-sec', dataset: { historySection: 'changes' } },
                 h('div', { class: 'wb-title-with-help' },
                     h('h2', { class: 'wb-h2', text: i18n('Change history') }),
-                    helpButton(i18n('Change history'), () => [
-                        i18n('Everything applied from the workbench in this session (AI edits, Q&A fixes, or rule suggestions).'),
-                        i18n('Each entry can be undone independently until the page is reloaded.'),
-                    ])),
+                    helpButton(i18n('Change history'), () => (simple
+                        ? [
+                            i18n('Changes you confirmed in the Q&A Assistant, and switches back to the recommended setup, are listed here.'),
+                            i18n('Each entry can be undone on its own, even after reloading the page. Anything you changed again afterwards is kept.'),
+                        ]
+                        : [
+                            i18n('Everything applied from the workbench in this session (AI edits, Q&A fixes, or rule suggestions).'),
+                            i18n('Each entry can be undone independently until the page is reloaded.'),
+                        ]))),
                 storageErr ? h('p', { class: 'wb-msg-error', text: storageErr.message }) : null,
-                h('div', { class: 'wb-filters' },
+                simple ? null : h('div', { class: 'wb-filters' },
                     [['', i18n('All')], ...filterEntries].map(([k, n]) => h('button', {
                         type: 'button',
                         class: 'wb-chip',
@@ -354,9 +364,11 @@ export function createHistoryPage(app) {
                 !list.length
                     ? h('p', {
                         class: 'wb-note',
-                        text: filter
-                            ? i18n('No changes for this workbench yet.')
-                            : i18n('No changes yet. Changes applied in AI iteration or through a suggestion button are recorded here.'),
+                        text: simple
+                            ? i18n('No changes yet. Changes you confirm in the Q&A Assistant show up here and can be undone.')
+                            : (filter
+                                ? i18n('No changes for this workbench yet.')
+                                : i18n('No changes yet. Changes applied in AI iteration or through a suggestion button are recorded here.')),
                     })
                     : (() => {
                         const toneOf = (ws) => (app.iterateTargets?.({ enabledOnly: false }) || []).find(t => t.id === ws)?.tone || TONE_FALLBACK[ws] || ws;

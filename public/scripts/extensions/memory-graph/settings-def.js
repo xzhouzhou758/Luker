@@ -38,11 +38,21 @@ import { CADENCE_PRESETS } from './lens/settings/settings-model.js';
 import { sanitizeMemoryLensLabels } from './lens/schema/schema-model.js';
 import { TEMPLATES, buildTemplate } from './lens/schema/templates.js';
 import { createMemoryWorkspace } from './lens/index.js';
+import {
+    appendIgnoredTags,
+    applyFilterMode,
+    applyMemoryTier,
+    captureMemoryTiers,
+    checkMemoryTiers,
+    describeMemoryStatus,
+    describeMemoryTier,
+    detectFilterMode,
+    detectMemoryTier,
+    parseExtraTagTokens,
+    releaseBuiltInStatusbarFilter,
+    restoreMemoryTiers,
+} from './simple-tiers.js';
 import { notifyMemorySettingsChanged, subscribeMemorySettings } from './settings-events.js';
-
-const THINK_ONLY_BLACK = 'think, thinking';
-const STATUSBAR_FILTER_BLACK = 'think, thinking, details, summary, !--, statusbar, Memory';
-const DEFAULT_SCHEMA_TYPE_IDS = ['event', 'character_sheet', 'location_state', 'thread'];
 
 const MEMORY_AI_SLOTS = Object.freeze([
     {
@@ -73,122 +83,17 @@ const MEMORY_AI_SLOTS = Object.freeze([
     },
 ]);
 
+function memoryWasConfiguredAtStartup(readStartup) {
+    const mg = readStartup('memory_graph');
+    const lens = readStartup('memory_lens');
+    return (mg !== undefined && mg !== null) || (lens !== undefined && lens !== null);
+}
+
 const ctx = () => globalThis.Luker?.getContext?.();
 const DRAWER_KEYS = new Set(MEMORY_SETTING_KEYS);
 const ADVANCED_FIELDS = Object.values(CONFIG_FIELDS);
 const ADVANCED_KEYS = new Set(ADVANCED_FIELDS.map(def => def.key));
 const T = (text) => () => i18n(text);
-
-function normalizeTagKeySet(rawBlack) {
-    return new Set(
-        String(rawBlack || '')
-            .split(/[,，;\n]+/)
-            .map(s => s.trim().toLowerCase())
-            .filter(Boolean),
-    );
-}
-
-function sameTagSet(a, b) {
-    const sa = normalizeTagKeySet(a);
-    const sb = normalizeTagKeySet(b);
-    if (sa.size !== sb.size) return false;
-    for (const item of sa) {
-        if (!sb.has(item)) return false;
-    }
-    return true;
-}
-
-function detectFilterMode() {
-    const raw = ctx()?.extensionSettings?.memory_lens?.tagFilter;
-    if (!raw || typeof raw !== 'object') return 'think-only';
-    if (raw.enabled === false) return 'off';
-    const presets = Array.isArray(raw.presets) ? raw.presets : [];
-    const cur = presets.find(p => p && p.id === raw.active) || presets[0];
-    if (!cur || String(cur.white || '').trim()) return 'custom';
-    if (sameTagSet(cur.black, STATUSBAR_FILTER_BLACK)) return 'think-and-ui';
-    if (sameTagSet(cur.black, THINK_ONLY_BLACK)) return 'think-only';
-    return 'custom';
-}
-
-function applyFilterMode(mode = 'think-only') {
-    const c = ctx();
-    if (!c?.extensionSettings) return;
-    if (!c.extensionSettings.memory_lens || typeof c.extensionSettings.memory_lens !== 'object') {
-        c.extensionSettings.memory_lens = {};
-    }
-    const lens = c.extensionSettings.memory_lens;
-    const raw = lens.tagFilter;
-    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.presets) || raw.presets.length === 0) {
-        lens.tagFilter = {
-            enabled: mode !== 'off',
-            active: 'default',
-            presets: [{
-                id: 'default',
-                name: i18n('Default'),
-                black: mode === 'think-and-ui' ? STATUSBAR_FILTER_BLACK : THINK_ONLY_BLACK,
-                white: '',
-            }],
-            mirrorPrompt: true,
-        };
-    } else if (mode === 'off') {
-        raw.enabled = false;
-    } else {
-        raw.enabled = true;
-        const cur = raw.presets.find(p => p && p.id === raw.active) || raw.presets[0];
-        if (cur) {
-            cur.black = mode === 'think-and-ui' ? STATUSBAR_FILTER_BLACK : THINK_ONLY_BLACK;
-            cur.white = '';
-        }
-        if (raw.mirrorPrompt === undefined) raw.mirrorPrompt = true;
-    }
-    c.saveSettingsDebounced?.();
-    try {
-        globalThis.dispatchEvent?.(new CustomEvent(FILTER_CHANGED_EVENT));
-    } catch { /* non-browser */ }
-}
-
-function describeMemoryStatus(mg = getSettings()) {
-    if (!mg?.enabled) return i18n('Off');
-    const updateEvery = Math.max(1, Math.floor(Number(mg.updateEvery) || 2));
-    const visible = Math.max(0, Math.floor(Number(mg.llmVisibleRecentMessages) || 0));
-    return [
-        i18nFormat('Extract every ${0} turns', updateEvery),
-        visible > 0 ? i18nFormat('Keep latest ${0} messages', visible) : i18n('Keep full history'),
-    ].join(' · ');
-}
-
-function describeMemoryTier(mg = getSettings()) {
-    if (!mg?.enabled) return i18n('Not enabled');
-    const info = ctx() ? getSchemaScopeInfo(ctx(), mg) : null;
-    const schema = normalizeNodeTypeSchema(info?.schema ?? mg?.nodeTypeSchema);
-    const defaultSchema = normalizeNodeTypeSchema(getDefaultNodeTypeSchema() || null);
-    const currentIds = Array.isArray(schema) ? schema.map(item => String(item?.id || '').trim()).filter(Boolean) : [];
-    const defaultIds = Array.isArray(defaultSchema) && defaultSchema.length > 0
-        ? defaultSchema.map(item => String(item?.id || '').trim()).filter(Boolean)
-        : DEFAULT_SCHEMA_TYPE_IDS;
-    const sameOrder = (a, b) => a.length === b.length && a.every((v, idx) => v === b[idx]);
-    const labels = {
-        default: 'General story',
-        simple: 'Streamlined',
-        romance: 'Romance & daily',
-        adventure: 'Fantasy adventure',
-        mystery: 'Mystery',
-        life: 'Life simulation',
-        custom: 'Custom structure',
-    };
-    let tplId = 'custom';
-    if (!currentIds.length || sameOrder(currentIds, defaultIds)) tplId = 'default';
-    else {
-        for (const tpl of TEMPLATES) {
-            const tplIds = ['event', ...tpl.types.map(entry => (typeof entry === 'string' ? entry : entry.id))];
-            if (sameOrder(currentIds, tplIds)) {
-                tplId = tpl.id;
-                break;
-            }
-        }
-    }
-    return i18n(labels[tplId] || labels.custom);
-}
 
 // ---------------------------------------------------------------------------
 // Store: every path is routed to Memory Graph's own writers
@@ -646,12 +551,54 @@ export const MEMORY_SETTINGS_DEF = Object.freeze({
             run: () => openWorkspaceInPopup(workspace, { title: i18n('Memory Graph') }),
         },
     ],
+    quickTiers: {
+        label: T('Memory Graph'),
+        openLabel: T('Graph & tune'),
+        help: T('Summarizes characters and plot events in the background every few turns so long stories stay coherent. Light cost.'),
+        tiers: [
+            { id: 'off', label: T('Off (Simple)'), status: T('Not enabled'), apply: () => applyMemoryTier('off') },
+            { id: 'light', label: T('Thrifty'), apply: () => applyMemoryTier('light') },
+            { id: 'balanced', label: T('Balanced'), apply: () => applyMemoryTier('balanced') },
+            { id: 'fine', label: T('Fine'), apply: () => applyMemoryTier('fine') },
+            { id: 'managed', label: T('Managed by Orchestration'), status: T('Managed by Orchestration'), hidden: true, apply: () => applyMemoryTier('managed') },
+        ],
+        detect: () => detectMemoryTier(),
+        describe: () => describeMemoryTier(),
+        facets: [
+            {
+                id: 'filter',
+                label: T('Tag filter'),
+                options: [
+                    { id: 'think-only', label: T('Only strip thinking') },
+                    { id: 'think-and-ui', label: T('Strip thinking & status bars') },
+                    { id: 'off', label: T('No tag filter') },
+                    { id: 'release', hidden: true },
+                ],
+                apply: (_store, option) => (option === 'release' ? releaseBuiltInStatusbarFilter() : applyFilterMode(option)),
+                detect: () => detectFilterMode(),
+            },
+        ],
+        actions: [
+            {
+                id: 'ignore-tags',
+                label: T('Ignore extra tags'),
+                validate: (value) => parseExtraTagTokens(value).length > 0,
+                describe: (value) => i18nFormat('Ignore tags: ${0}', parseExtraTagTokens(value).join(', ')),
+                run: (_store, value) => appendIgnoredTags(value),
+            },
+        ],
+        capture: () => captureMemoryTiers(),
+        restore: (_store, patch) => restoreMemoryTiers(patch),
+        check: () => checkMemoryTiers(),
+    },
     hooks: {
+        wasConfiguredAtStartup: memoryWasConfiguredAtStartup,
         aiSlots: MEMORY_AI_SLOTS,
         askSnapshot: () => {
             const mg = getSettings();
             return {
                 enabled: Boolean(mg.enabled),
+                tier: detectMemoryTier(mg) || 'custom',
                 recallMethod: String(mg.recallMethod || 'llm'),
                 tagFilter: detectFilterMode(),
             };

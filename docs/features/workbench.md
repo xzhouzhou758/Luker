@@ -1,15 +1,25 @@
 # Workbench
 
-Workbench is Luker's unified workspace for inspecting prompts, diagnosing issues, visualizing Memory Graph, Orchestrator, and Image Generation activity, and tuning presets, character cards, world books, memory graph config, memory graph content, orchestration profiles, and image generation profiles with AI.
+Workbench is Luker's unified workspace extension for configuring APIs and extensions in Simple or Advanced mode, inspecting prompts, diagnosing issues and applying guided fixes, importing feature presets and shareable preset packs, managing local configuration backups, visualizing Memory Graph, Orchestrator, and Image Generation activity, and tuning presets, character cards, world books, memory graph config, memory graph content, orchestration profiles, and image generation profiles with AI.
 
 ## Opening Workbench
 
-- Click the wand menu next to the message input box and select **Workbench**.
-- Click the corner entry pill in the bottom-right corner, which displays the current prompt token count and pending suggestion count.
-- Press `Alt+W` to open or collapse the window.
-- Click **Open in Workbench** inside **Extensions → Memory**, **Extensions → Orchestrator**, or **Extensions → Image Generation**, or select **Image Studio** in the wand menu.
+Workbench supports three entry modes (switchable live in **Settings → Window** without reloading):
 
-Workbench opens as a rounded floating window on both desktop and narrow mobile screens (`<= 640px`). Drag the title bar to move the floating window, drag the bottom-right corner (or the bottom edge on mobile) to resize, or double-click / double-tap the title bar (or click Maximize) to switch between small and large views.
+- **Top bar icon** (default) — click the Workbench button on the top navigation bar.
+- **Floating corner pill** — click the draggable pill in the bottom-right corner, which displays the current prompt token count and pending suggestion count.
+- **Wand menu & shortcut only** — click the wand menu next to the message input box and select **Workbench**, or press `Alt+W` to open or collapse the window.
+
+You can also open Workbench directly from **Open in Workbench** inside any migrated extension's native drawer (Memory Graph, Multi-Agent Orchestrator, Image Generation, Search Tools, TTS, Card Editor Assistant, Completion Preset Assistant), from **Image Studio** in the wand menu, or via the **Edit with AI** shortcut buttons on the Character Card and World Info panels.
+
+Workbench opens as a rounded floating window on both desktop and narrow mobile screens (`<= 720px`). Drag the title bar to move the floating window, drag the bottom-right corner (or the bottom edge on mobile) to resize, or double-click / double-tap the title bar (or click Maximize) to switch between small and large views.
+
+## Simple and Advanced Modes
+
+Workbench offers two modes that you can switch between at any time from the header:
+
+- **Simple mode** (default) — provides a streamlined home page with one-click quick tiers across registered extensions, guided API configuration with live model probing and connection tests, feature preset import (from files or URLs), shareable **Preset Packs (v1)** (full bundles or single-module packs stripped of secrets and executable custom tools), and local **Config Backups** with one-click restore.
+- **Advanced mode** — exposes the full workspace navigation, including Overview, Q&A, AI Iteration, Change History, unified Extension Settings, API Settings, Feature Presets, and embedded Memory Graph, Multi-Agent Orchestrator, and Image Generation workspaces.
 
 ## Tabs
 
@@ -23,7 +33,7 @@ Local suggestions check memory graph, orchestration, preset, and character card 
 
 ### Q&A
 
-A read-only diagnostic assistant. Ask questions in natural language—for example why a reply was written a certain way, why a request failed, or which part consumes the most tokens.
+An AI diagnostic and guided-action assistant. Ask questions in natural language—for example why a reply was written a certain way, why a request failed, or which part consumes the most tokens—and when a configuration tweak can help, Q&A can propose confirmable actions (such as switching extension quick tiers or applying safe adjustments) that you review before applying, with persistent undo recorded in **Change history**.
 
 ![Workbench Q&A](/images/workbench/02-qa.png)
 
@@ -47,7 +57,7 @@ Proposed changes appear in a **Change list** with before/after diffs. Tick the c
 
 ### Change history
 
-Lists every change applied through AI iteration or a suggestion button during the current session, filterable by workbench. Each entry can be undone individually.
+Lists changes applied through AI iteration, Q&A action proposals, or suggestion buttons, filterable by workbench with expandable detail inspection and persistent undo support.
 
 ![Workbench Change history](/images/workbench/04-change-history.png)
 
@@ -96,7 +106,8 @@ Configure one shared **AI connection** and **Generation preset** for Q&A and eve
 - **Built-in preset actions** — **View built-in plugin-only** opens a read-only viewer displaying full sampling parameters and prompt entries, offering **Copy to my presets (editable)** to save a copy to your library and **Open as reference in Preset Workbench** to inspect it as a reference. **Derive from an existing preset** opens the preset workspace with **Jailbreak-only** and **Built-in · plugin-only** preselected.
 - **Confirmation** — toggle whether AI iteration shows changes in a review list before applying.
 - **Read** — choose which local sources Q&A may access, how many surrounding chat floors to include, whether to redact secrets, and whether to preview before sending.
-- **Window** — toggle the corner entry pill, choose **Workbench default size** (`Small window` / `Large window`), configure the shared **Run panel** auto-open toggle and **Run panel default size**, set the `Alt+W` shortcut, or reset both windows' desktop and mobile positions immediately.
+- **Window** — choose the entry mode (**Top bar icon** / **Corner pill** / **Wand menu only**), choose **Workbench default size** (`Small window` / `Large window`), configure the shared **Run panel** auto-open toggle and **Run panel default size**, set the `Alt+W` shortcut, or reset both windows' desktop and mobile positions immediately.
+- **API & Background auxiliary model** — manage API connection profiles with model probing and connection tests, set the global **Background auxiliary model** shared by background tasks, import feature presets from files or URLs, and manage **Preset Packs** and local **Config Backups**.
 - **Suggestions** — enable or disable individual local check rules.
 - **Prompts** — inspect the system prompts used by Q&A and each AI iteration target, and toggle the workbench instruction prefix.
 
@@ -107,4 +118,5 @@ Configure one shared **AI connection** and **Generation preset** for Q&A and eve
 - [Completion Preset Assistant](/features/preset-assistant) — preset editing modes and skill extraction
 - [Character Card Editor Assistant](/features/card-editor/) — character card editing and CardApp Studio
 - [Image Generation & AI Illustration](/features/image-generation) — image backends, reference images, character archive, and Studio workflows
-- [Workbench Extension API](/development/extension-api/workbench) — register custom workspaces, iteration targets, Q&A providers, and suggestion rules
+- [Workbench Extension API](/development/extension-api/workbench) — register settings screens, custom workspaces, iteration targets, Q&A providers, and suggestion rules
+- [Preset Pack Specification](/development/extension-api/preset-pack-spec) — shareable v1 preset pack schema and safety rules

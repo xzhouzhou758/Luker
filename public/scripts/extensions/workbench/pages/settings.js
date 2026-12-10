@@ -7,7 +7,7 @@
 import { i18n, i18nFormat } from '../i18n.js';
 import { h, put, clear, prefersReducedMotion, scrollChildIntoView } from '../../../lens-shared/util.js';
 import { createBehaviorSummary } from '../../../lens-shared/behavior-summary.js';
-import { button, link, dot, checkRow, select, sectionTitle, loading } from '../ui/components.js';
+import { button, link, dot, checkRow, select, segmented, sectionTitle, loading } from '../ui/components.js';
 import { listRules } from '../model/suggest.js';
 import { resolveAiRow } from '../model/ai-source.js';
 import { buildWorkbenchAiSummary, buildWorkbenchQaSummary } from '../model/behavior-summary-models.js';
@@ -77,6 +77,8 @@ export function createSettingsPage(app) {
     let targetsOpen = false;
     let liveSettings = null;
     const currentSettings = () => liveSettings ?? app.settings() ?? {};
+    const resolvedUiMode = () => (typeof app.uiMode === 'function' ? app.uiMode() : (currentSettings().uiMode || 'advanced'));
+    const isSimpleMode = () => resolvedUiMode() === 'simple';
     const resolvedEntryMode = () => {
         if (typeof app.entryMode === 'function') return app.entryMode();
         const s = currentSettings();
@@ -119,10 +121,12 @@ export function createSettingsPage(app) {
             const shared = s.ai?.default || {};
             const rows = activeRows();
             let targetOverrideCount = 0;
-            for (const row of rows) {
-                const own = s.ai?.[row.key];
-                if (String(own?.connection || '').trim() || String(own?.preset || '').trim()) {
-                    targetOverrideCount += 1;
+            if (!isSimpleMode()) {
+                for (const row of rows) {
+                    const own = s.ai?.[row.key];
+                    if (String(own?.connection || '').trim() || String(own?.preset || '').trim()) {
+                        targetOverrideCount += 1;
+                    }
                 }
             }
             const sharedConnection = String(shared.connection || '').trim()
@@ -133,7 +137,7 @@ export function createSettingsPage(app) {
                 sharedConnection,
                 sharedPreset,
                 userPresets: choices ? (choices.presets || []) : null,
-                reviewChanges: s.reviewChanges !== false,
+                reviewChanges: isSimpleMode() ? true : s.reviewChanges !== false,
                 targetOverrideCount,
             });
         },
@@ -393,20 +397,31 @@ export function createSettingsPage(app) {
                     button(i18n('Manage in API Settings'), () => app.go('api'), { iconName: 'plug', className: 'is-sm' }))
                 : (typeof app.openConnectionManager === 'function'
                     ? h('div', { class: 'wb-aux-card-acts' },
-                        button(i18n('Open Connection Manager'), () => app.openConnectionManager(), { iconName: 'plug', className: 'is-sm' }))
+                        button(i18n('Open Connection Manager'), () => app.openConnectionManager(), { className: 'is-sm' }))
                     : null));
     }
 
     function aiSection() {
         const errs = Object.values(choices?.errors || {}).filter(Boolean);
+        const simple = isSimpleMode();
         return h('section', null,
             sectionTitle(i18n('AI used inside Workbench'), testing ? h('span', { class: 'wb-note', text: i18n('Testing…') }) : link(i18n('Test default'), () => test())),
             aiSummary.el,
             errs.length ? h('p', { class: 'wb-msg-error', text: errs.join(' · ') }) : null,
             !choices
                 ? loading(i18n('Reading connection profiles…'))
-                : h('div', null, auxiliaryCard(), sharedBlock(), targetsBlock()),
-            h('div', { class: 'wb-checks' },
+                : simple
+                    ? h('div', null,
+                        auxiliaryCard(),
+                        h('p', { class: 'wb-note wb-api-note' },
+                            i18n('Need separate models per target or direct auto-apply? '),
+                            link(i18n('Switch to Advanced mode'), () => {
+                                if (typeof app.setUiMode === 'function') app.setUiMode('advanced');
+                                else edit(n => { n.uiMode = 'advanced'; });
+                                paint();
+                            })))
+                    : h('div', null, auxiliaryCard(), sharedBlock(), targetsBlock()),
+            simple ? null : h('div', { class: 'wb-checks' },
                 fieldKey('reviewChanges', checkRow({ checked: currentSettings().reviewChanges !== false, label: i18n('Show me the changes first — do not apply them directly'), onChange: (v) => edit(n => { n.reviewChanges = v; }, aiSummary) }))));
     }
 
@@ -445,10 +460,30 @@ export function createSettingsPage(app) {
     }
 
     function modeAndEntrySection() {
+        const mode = resolvedUiMode();
         const entry = resolvedEntryMode();
         return h('section', null,
             sectionTitle(i18n('Interface & entry')),
             h('div', { class: 'wb-list' },
+                setRow(
+                    i18n('Interface mode'),
+                    mode === 'simple'
+                        ? i18n('Simple mode hides complex tuning and keeps edits reviewed before applying')
+                        : i18n('Advanced mode unlocks per-target overrides, custom prompts and full plugin tuning'),
+                    segmented(
+                        [
+                            { value: 'simple', label: i18n('Simple mode') },
+                            { value: 'advanced', label: i18n('Advanced mode') },
+                        ],
+                        mode,
+                        (v) => {
+                            if (typeof app.setUiMode === 'function') app.setUiMode(v);
+                            else edit(n => { n.uiMode = v; });
+                            paint();
+                        },
+                        { ariaLabel: i18n('Interface mode') },
+                    ),
+                ),
                 setRow(
                     i18n('Quick entry style'),
                     i18n('Switch immediately without reload. Wand menu and shortcut always remain available'),
@@ -473,20 +508,22 @@ export function createSettingsPage(app) {
         clear(el);
         liveSettings = JSON.parse(JSON.stringify(app.settings() || {}));
         const s = currentSettings();
+        const simple = isSimpleMode();
+        const showRunPanelPrefs = !simple || Boolean(app.hasEnabledRunPanelProducer?.());
         const aiSec = aiSection();
         const qaSec = qaSection();
         put(el,
             h('div', null, h('h2', { class: 'wb-h2', text: i18n('Settings') })),
             modeAndEntrySection(),
             aiSec,
-            promptSection(),
+            simple ? null : promptSection(),
             qaSec,
             h('section', null,
                 sectionTitle(i18n('Window')),
                 h('div', { class: 'wb-list' },
                     setRow(i18n('Workbench default size'), null, select([{ value: 'small', label: i18n('Small window') }, { value: 'large', label: i18n('Large window') }], s.defaultSize === 'large' ? 'large' : 'small', (v) => { const next = v === 'large' ? 'large' : 'small'; edit(n => { n.defaultSize = next; }); app.setWindowSize?.(next); paint(); }, { ariaLabel: i18n('Workbench default size') })),
-                    setRow(i18n('Run panel'), null, checkRow({ checked: getRunDockPrefs().autoOpen !== false, label: i18n('Open automatically on run'), onChange: (v) => { setRunDockPrefs({ autoOpen: Boolean(v) }); paint(); } })),
-                    setRow(i18n('Run panel default size'), null, select([{ value: 'small', label: i18n('Small window') }, { value: 'large', label: i18n('Large window') }], getRunDockPrefs().defaultSize === 'large' ? 'large' : 'small', (v) => { setRunDockPrefs({ defaultSize: v === 'large' ? 'large' : 'small' }); paint(); }, { ariaLabel: i18n('Run panel default size') })),
+                    showRunPanelPrefs ? setRow(i18n('Run panel'), null, checkRow({ checked: getRunDockPrefs().autoOpen !== false, label: i18n('Open automatically on run'), onChange: (v) => { setRunDockPrefs({ autoOpen: Boolean(v) }); paint(); } })) : null,
+                    showRunPanelPrefs ? setRow(i18n('Run panel default size'), null, select([{ value: 'small', label: i18n('Small window') }, { value: 'large', label: i18n('Large window') }], getRunDockPrefs().defaultSize === 'large' ? 'large' : 'small', (v) => { setRunDockPrefs({ defaultSize: v === 'large' ? 'large' : 'small' }); paint(); }, { ariaLabel: i18n('Run panel default size') })) : null,
                     setRow(i18n('Shortcut'), i18n('Can also be opened from the wand menu'), select([{ value: 'alt+w', label: 'Alt + W' }, { value: '', label: i18n('No shortcut') }], s.hotkey ?? 'alt+w', (v) => edit(n => { n.hotkey = v; }), { ariaLabel: i18n('Shortcut') })),
                     setRow(i18n('Window and entry position'), i18n('Drag the title bar to move, the bottom-right corner to resize, double-click the title bar to maximize'), button(i18n('Reset position'), () => { app.resetWindowPosition?.(); resetRunDockPosition(); app.toast(i18n('Window position restored')); }, { className: 'is-sm' })))),
             rulesSection());
@@ -583,13 +620,13 @@ export function createSettingsPage(app) {
             choices = null;
             if (el.isConnected) {
                 ensureChoices();
-                loadPrompts();
+                if (!isSimpleMode()) loadPrompts();
                 paint();
             }
         },
         onUiModeChange() {
             if (!el.isConnected) return;
-            if (!prompts) loadPrompts();
+            if (!isSimpleMode() && !prompts) loadPrompts();
             paint();
         },
         destroy() {

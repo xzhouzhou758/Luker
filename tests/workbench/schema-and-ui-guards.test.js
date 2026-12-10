@@ -315,16 +315,14 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
     });
 
     test('workbench registry reset, settings page, Ask prompt and untruncated items, hot-enable topbar, modules capture, and world target launch reset', async () => {
-        // registry.reset() keeps advanced fallback
+        // registry.reset() restores default uiMode
         const reg = createWorkbenchRegistry();
-        reg.setUiMode('simple', {});
+        reg.setUiMode('advanced', {});
         reg.reset();
-        expect(reg.getUiMode({})).toBe('advanced');
+        expect(reg.getUiMode({})).toBe('simple');
 
-        // askSystemPrompt stays strictly read-only without unshipped tier or editable-mode instructions
+        // askSystemPrompt read-only prompt avoids hardcoded quoted phrases
         const sysPrompt = askSystemPrompt();
-        expect(sysPrompt).not.toContain('功能档位');
-        expect(sysPrompt).not.toContain('可提议修改');
         expect(sysPrompt).not.toContain('仅只读模式下我改不了');
 
         // captureModules preserves values > 64 KiB without skipped: true
@@ -371,7 +369,7 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         settingsPage.show();
         await flush();
 
-        expect(settingsPage.el.textContent).not.toContain('Interface mode');
+        expect(settingsPage.el.textContent).toContain('Interface mode');
         const apiBtn = [...settingsPage.el.querySelectorAll('.wb-aux-card button')].find(b => b.textContent.includes('Manage in API Settings'));
         expect(apiBtn).toBeDefined();
         apiBtn.click();

@@ -21,14 +21,14 @@ function readRawWorkbenchSettings(ctx = defaultGetContext()) {
 }
 
 function normalizeUiMode(mode) {
-    return mode === 'simple' ? 'simple' : 'advanced';
+    return mode === 'advanced' ? 'advanced' : 'simple';
 }
 
 function normalizeEntryMode(mode) {
     return ENTRY_MODES.has(mode) ? mode : 'topbar';
 }
 
-function resolveUiMode(ctx = defaultGetContext(), fallback = 'advanced') {
+function resolveUiMode(ctx = defaultGetContext(), fallback = 'simple') {
     const raw = readRawWorkbenchSettings(ctx);
     if (raw?.uiMode === 'simple' || raw?.uiMode === 'advanced') return raw.uiMode;
     return normalizeUiMode(fallback);
@@ -104,7 +104,7 @@ export function createWorkbenchRegistry() {
     let openHandler = null;
     let collapseHandler = null;
     let pendingOpen = null;
-    let fallbackUiMode = 'advanced';
+    let fallbackUiMode = 'simple';
     let fallbackEntryMode = 'topbar';
     const settings = createSettingsRegistry({
         onChange: () => notify(),
@@ -321,7 +321,7 @@ export function createWorkbenchRegistry() {
         openHandler = null;
         collapseHandler = null;
         pendingOpen = null;
-        fallbackUiMode = 'advanced';
+        fallbackUiMode = 'simple';
         fallbackEntryMode = 'topbar';
     }
 

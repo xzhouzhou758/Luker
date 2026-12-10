@@ -22,6 +22,15 @@ import { saveSettingsChecked } from '../../../lens-shared/model/patch.js';
 import { computeImageCapabilities } from '../capabilities.js';
 import { buildIllustrationMainSummary, buildIllustrationProfileAgentSummary } from '../behavior-summary-models.js';
 import { getSdWorkspace } from '../lens/index.js';
+import {
+    applySdTier,
+    detectSdTier,
+    inspectSdConnectionStatus,
+    isSdActive,
+    openSdExtensionSettings,
+    sdSimpleText,
+    writeSdFlag,
+} from '../lens/simple-presets.js';
 import { setSdSettingsStore } from '../settings-store.js';
 import { findCharacterImageConflict } from './task.js';
 import {
@@ -167,8 +176,7 @@ export async function initSettingsUi({
 
     function writePath(path, raw) {
         if (path.startsWith('sd.')) {
-            sdSettings()[path.slice(3)] = Boolean(raw);
-            saveSettings();
+            writeSdFlag(sdSettings(), path.slice(3), raw);
             return;
         }
         const presetPath = PRESET_PATHS[path];
@@ -469,6 +477,11 @@ export async function initSettingsUi({
     const noPreset = () => busy || !currentPreset();
     const hasWorkbench = () => Boolean(getWorkbenchApi(context));
     const pendingLegacy = () => Array.isArray(settings.pendingCharacterDesignPrompts) && settings.pendingCharacterDesignPrompts.length > 0;
+    const tierStatus = (tier) => {
+        if (tier === 'auto-illustrate') return translate('Auto-illustrate story');
+        if (tier === 'manual-studio') return translate('Manual studio anytime');
+        return translate('Not enabled');
+    };
     const openStudio = () => {
         const workspace = getSdWorkspace();
         if (workspace) openWorkspaceInPopup(workspace, { opts: { subview: 'studio' }, title: translate('Image Generation') });
@@ -632,7 +645,62 @@ export async function initSettingsUi({
                 run: openStudio,
             },
         ],
+        quickTiers: {
+            label: T('Image Generation'),
+            help: T('Generate story illustrations and manage image studio workflows'),
+            tiers: [
+                { id: 'off', label: T('Off (Simple)'), status: T('Not enabled'), apply: () => applySdTier('off', store) },
+                { id: 'manual-studio', label: T('Manual draw'), status: T('Manual studio anytime'), apply: () => applySdTier('manual-studio', store) },
+                { id: 'auto-illustrate', label: T('Auto illustrate'), status: T('Auto-illustrate story'), apply: () => applySdTier('auto-illustrate', store) },
+            ],
+            detect: () => detectSdTier(sdSettings()),
+            describe: () => tierStatus(detectSdTier(sdSettings())),
+            needsFunctionCalling: () => Boolean(sdSettings().function_tool),
+            alerts: () => {
+                if (!isSdActive(sdSettings()) || inspectSdConnectionStatus(context).configured) return [];
+                return [{
+                    id: 'no-image-service',
+                    text: () => sdSimpleText('connMissing', context),
+                    action: { label: () => sdSimpleText('connOpenSettings', context), run: () => openSdExtensionSettings() },
+                }];
+            },
+            capture: () => {
+                const sd = sdSettings();
+                return {
+                    enabled: Boolean(settings.enabled),
+                    autoGenerate: Boolean(settings.autoGenerate),
+                    interactive_mode: Boolean(sd.interactive_mode),
+                    function_tool: Boolean(sd.function_tool),
+                };
+            },
+            restore: (_store, patch) => {
+                for (const key of ['enabled', 'autoGenerate']) {
+                    if (Object.hasOwn(patch, key) && patch[key] !== undefined) store.set(key, patch[key]);
+                }
+                for (const key of ['interactive_mode', 'function_tool']) {
+                    if (Object.hasOwn(patch, key) && patch[key] !== undefined) store.set(`sd.${key}`, patch[key]);
+                }
+            },
+            check: () => {
+                const sd = sdSettings();
+                const missing = [];
+                for (const key of ['interactive_mode', 'function_tool']) {
+                    if (typeof sd[key] !== 'boolean') missing.push(`sd.${key}`);
+                }
+                for (const key of ['enabled', 'autoGenerate']) {
+                    if (typeof settings[key] !== 'boolean') missing.push(`sd.illustration.${key}`);
+                }
+                return { ok: missing.length === 0, missing };
+            },
+        },
         hooks: {
+            wasConfiguredAtStartup: (readStartup) => {
+                const sd = readStartup('sd');
+                if (!sd || typeof sd !== 'object' || Array.isArray(sd)) return false;
+                return isSdActive(sd)
+                    || sd.illustration?.initialized === true
+                    || (Array.isArray(sd.generationPresets?.presets) && sd.generationPresets.presets.length > 0);
+            },
             runPanelProducer: () => Boolean(settings.enabled),
             aiSlots: [
                 {

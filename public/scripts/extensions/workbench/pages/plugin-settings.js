@@ -11,7 +11,7 @@ import { readStatus, readState, resolveText } from '../../../lens-shared/setting
 import { renderWorkbenchSettings } from '../../../lens-shared/settings-schema/workbench.js';
 import { emptyState } from '../../../lens-shared/ui.js';
 import { icon } from '../icons.js';
-import { helpButton } from '../ui/components.js';
+import { helpButton, simpleNavBar } from '../ui/components.js';
 
 export function createPluginSettingsPage(app) {
     const el = h('div', { class: 'wb-page wb-plugin-settings' });
@@ -80,7 +80,9 @@ export function createPluginSettingsPage(app) {
         lastSig = sig;
         destroyViews();
         clear(el);
+        const nav = simpleNavBar(app, 'plugins');
         put(el,
+            nav,
             h('div', { class: 'wb-title-with-help' },
                 h('h2', { class: 'wb-h2', text: i18n('Extension settings') }),
                 helpButton(i18n('Extension settings'), () => [

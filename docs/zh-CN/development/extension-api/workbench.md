@@ -4,7 +4,7 @@
 
 仓库内参考实现：
 
-- `public/scripts/extensions/memory-graph/settings-def.js`、`orchestrator/settings-def.js` — 完整的 `registerSettings` 声明，含 `store`、`status`、`describe`
+- `public/scripts/extensions/memory-graph/settings-def.js`、`orchestrator/settings-def.js` — 完整的 `registerSettings` 声明，含 `store`、`status`、`describe`、`quickTiers`
 - `public/scripts/extensions/memory-graph/lens/index.js` — 工作区（`'memory'`）、问答数据源、建议规则与迭代目标
 - `public/scripts/extensions/orchestrator/lens/index.js` — 工作区（`'orch'`）、问答数据源、建议规则与迭代目标
 - `public/scripts/extensions/stable-diffusion/lens/index.js` — 工作区（`'sd'`）、问答数据源、建议规则与迭代目标
@@ -32,7 +32,7 @@ if (wb) {
 
 ```ts
 wb.open(opts?: {
-    page?: 'home' | 'ask' | 'ai' | 'hist' | 'plugins' | 'settings' | `ws:${string}`;
+    page?: 'simple' | 'home' | 'ask' | 'ai' | 'hist' | 'api' | 'plugins' | 'settings' | `ws:${string}`;
     ws?: string;       // 工作区 id（导航到 ws:<id>），或在 page === 'ai' 时指定迭代目标 id
     settings?: string; // 打开 page: 'plugins' 时自动展开并滚动定位的扩展设置声明 id
     chrome?: 'full' | 'focused'; // 窗口外观模式（'focused' 在单个工作区或 AI 视图下隐藏左侧栏）
@@ -214,7 +214,7 @@ const unregister = wb.registerSuggestRuleProvider({
 
 ## 注册设置界面
 
-`registerSettings(def)` 把扩展的一份设置声明放进工作台的**扩展设置**页（`page: 'plugins'`）。一份声明、两套渲染器：工作台用自己的组件渲染，`lens-shared/settings-schema/native.js` 在 Luker 原生扩展抽屉里渲染同一份声明。两边共用同一套校验、状态和显隐逻辑。
+`registerSettings(def)` 把扩展的一份设置声明放进工作台的扩展设置页、简易版首页和问问助手。一份声明、两套渲染器：工作台用自己的组件渲染，`lens-shared/settings-schema/native.js` 在 Luker 原生扩展抽屉里渲染同一份声明。两边共用同一套校验、状态和显隐逻辑。
 
 ```js
 const handle = wb.registerSettings({
@@ -230,7 +230,7 @@ const handle = wb.registerSettings({
 `registerSettings` 不会抛异常，出现以下情况返回 `null`：
 
 - 声明不是对象，`apiVersion` 缺失、不是正整数，或高于 `wb.settingsApiVersion`；
-- `id`、`title`、`store.get`、`store.set`、`groups` 缺失或格式错误，分组或字段 id 重复，字段类型未知，或 `hooks` 不合法（原因会用 `console.warn` 输出）；
+- `id`、`title`、`store.get`、`store.set`、`groups` 缺失或格式错误，分组或字段 id 重复，字段类型未知，或 `quickTiers` / `hooks` 不合法（原因会用 `console.warn` 输出）；
 - 该 `id` 已被另一个声明对象注册。
 
 句柄为 `{ id, unregister(), refresh(), open(opts?) }`；`open()` 会打开工作台插件页并定位到该声明。
@@ -288,6 +288,7 @@ export const SETTINGS_DEF = {
 | `help` | 放进 `?` 弹窗的说明，不会在控件下方堆小字 |
 | `describe(state)` | 随设置变化的动态说明（如“当前每 2 轮提取一次”）。两套渲染器都会显示在标签行和 `?` 弹窗里；分组也支持 `describe` |
 | `visibleWhen(state)` / `disabledWhen(state)` | 条件显示 / 条件禁用 |
+| `simple` | 为 `true` 时在工作台简易版也显示 |
 | `options` | `segment` / `select` 的 `{ value, label }` 数组，或 `(state) => 数组` |
 | `min`、`max`、`step`、`placeholder`、`rows` | 控件参数 |
 | `profileKind` | `connection-profile` 的类型：`'chat'`（默认）、`'embedding'`、`'rerank'` |
@@ -316,6 +317,35 @@ store: {
 
 `createObjectStore({ root, save?, write?, read? })`（从 `lens-shared/settings-schema/core.js` 和 `index.js` 导出）可以基于你自己的设置对象生成这样的 store。`write(path, value, root)` 可拦截某个路径来执行自己的副作用（处理完返回 `true`）；`read(path, root)` 可回答计算出来的路径（返回 `undefined` 表示交给默认读取）。返回的 store 还带有 `emit()`。
 
+## 简易版快捷档位（quickTiers）
+
+`def.quickTiers` 让工作台的简易版首页、开箱方案、问问助手的“改档位”动作和方案自检都能操作你的扩展，而不需要知道它内部的设置键名。
+
+```js
+SETTINGS_DEF.quickTiers = {
+    label: 'My Extension',
+    tiers: [
+        { id: 'off',  label: 'Off',  apply: (store) => store.set('enabled', false) },
+        { id: 'low',  label: 'Light', apply: (store) => { store.set('enabled', true); store.set('interval', 6); } },
+        { id: 'high', label: 'Fine',  apply: (store) => { store.set('enabled', true); store.set('interval', 1); } },
+    ],
+    // Must return the id of the tier whose settings are currently in effect, or ''.
+    detect: (store) => {
+        if (!store.get('enabled')) return 'off';
+        const n = store.get('interval');
+        return n === 6 ? 'low' : n === 1 ? 'high' : '';
+    },
+};
+```
+
+规则：
+
+- 至少两档。每档有 `id`、`label`、`apply(store)`；可选 `status`、`hidden`、`requires`（该档依赖的其他声明 id）。
+- `detect(store)` 必须是 `apply` 的反函数：执行某一档的 `apply(store)` 后，`detect(store)` 要返回该档的 id；设置对不上任何一档时返回 `''`（界面显示“自定义”）。
+- `offTier` 指定“关闭”档（声明了 `'off'` 档时默认就是它）。
+- 可选：`describe`、`facets`（带自己 `apply` / `detect` 的额外维度）、`capture` + `restore`（必须同时声明）、`check`、`alerts`、`needsFunctionCalling`、`help`、`openLabel`、`actions`。
+- `core.js` 里的辅助函数：`detectQuickTier(def)`、`applyQuickTier(def, tierId)`、`describeQuickTiers(def)`。
+
 ## 回退约定
 
 工作台可能不存在（没装、被禁用、接口版本太旧，或拒绝了声明）。这时扩展必须仍然完整可用：
@@ -329,7 +359,7 @@ store: {
 ## 查询、订阅与偏好
 
 - `wb.getWorkspaces({ enabledOnly? })`、`wb.getIterateTargets()`、`wb.getAskProviders()`、`wb.getSuggestRuleProviders()`
-- `wb.getSettingsDefs({ withHook? })` — 按 `order` 排序的已注册设置声明；`wb.getSettingsDef(id)` — 单个声明，不存在返回 `null`
+- `wb.getSettingsDefs({ withQuickTiers?, withHook? })` — 按 `order` 排序的已注册设置声明；`wb.getSettingsDef(id)` — 单个声明，不存在返回 `null`
 - `wb.collapse()` — 窗口已打开时将其收起（返回布尔值）
 - `wb.subscribe(listener)` — 注册或设置变化时触发，返回 `unsubscribe()`；`wb.notify()` 让工作台重新读取全部内容
 - `wb.getUiMode()` / `wb.setUiMode(mode)` / `wb.onUiModeChange(fn)` — `'simple'` 或 `'advanced'`
@@ -362,10 +392,17 @@ export const SETTINGS_DEF = {
         id: 'basic',
         title: 'Basics',
         fields: [
-            { key: 'interval', type: 'number', label: 'Run every N turns', min: 1, max: 20,
+            { key: 'interval', type: 'number', label: 'Run every N turns', min: 1, max: 20, simple: true,
               describe: (s) => `Currently every ${s.interval} turn(s)` },
         ],
     }],
+    quickTiers: {
+        tiers: [
+            { id: 'off', label: 'Off', apply: (st) => st.set('enabled', false) },
+            { id: 'on', label: 'On', apply: (st) => { st.set('enabled', true); st.set('interval', 2); } },
+        ],
+        detect: (st) => (!st.get('enabled') ? 'off' : st.get('interval') === 2 ? 'on' : ''),
+    },
 };
 ```
 

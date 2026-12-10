@@ -279,6 +279,12 @@ export function createLukerSource(opts = {}) {
             const ctx = getContext();
             const settings = settingsOf(ctx);
             settings.enabled = Boolean(value);
+            if (!settings.enabled) {
+                const mgApi = ctx?.getExtensionApi?.('memory-graph');
+                if (mgApi?.isManagedByOrchestration?.()) {
+                    mgApi.setManagedByOrchestration?.(false);
+                }
+            }
             await persistHostSettings(ctx);
             try { ctx?.eventSource?.emit?.(CONFIG_CHANGED_EVENT); } catch { /* 忽略事件派发异常 */ }
             getWorkbenchApi(ctx)?.notify?.();
@@ -303,6 +309,11 @@ export function createLukerSource(opts = {}) {
                             settings.activePresetIds.director = preferredId;
                         }
                     }
+                }
+            } else {
+                const mgApi = ctx?.getExtensionApi?.('memory-graph');
+                if (mgApi?.isManagedByOrchestration?.()) {
+                    mgApi.setManagedByOrchestration?.(false);
                 }
             }
             invalidateSkillInventory();

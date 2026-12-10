@@ -18,6 +18,7 @@ import { createEmitter } from '../../lens-shared/settings-schema/core.js';
 import { mountExtensionSettings } from '../../lens-shared/settings-schema/index.js';
 import { buildSearchToolsLorebookSummary, buildSearchToolsMainSummary } from './behavior-summary-models.js';
 import { SEARCH_PROVIDERS } from './providers.js';
+import { applySearchTier, detectSearchTier } from './simple-presets.js';
 
 const GEMINI_CHAT_COMPLETION_SOURCES = new Set(['makersuite', 'vertexai']);
 const VALID_SAFE_SEARCH = new Set(['off', 'moderate', 'strict']);
@@ -670,7 +671,72 @@ export function createSearchToolsSettingsUi(deps) {
                     ],
                 },
             ],
+            quickTiers: {
+                label: T('Web Search'),
+                help: T('Lets the AI look up real-world facts on demand. Free search works out of the box with Function Calling enabled.'),
+                tiers: [
+                    { id: 'off', label: T('Off (Simple)'), status: T('Not enabled'), apply: () => applySearchTier('off', store) },
+                    { id: 'free-auto', label: T('Free search'), status: T('Ready-to-use free search'), apply: () => applySearchTier('free-auto', store) },
+                    { id: 'pro-key', label: T('Pro search (Key)'), status: T('High-quality search (API key)'), apply: () => applySearchTier('pro-key', store) },
+                    { id: 'auto-current', label: T('Auto search'), status: T('Custom advanced search'), hidden: true, apply: () => applySearchTier('auto-current', store) },
+                ],
+                detect: () => detectSearchTier(getSettings()),
+                describe: () => {
+                    const tier = detectSearchTier(getSettings());
+                    if (tier === 'off') return i18n('Not enabled');
+                    if (tier === 'free-auto') return i18n('Ready-to-use free search');
+                    if (tier === 'pro-key') return i18n('High-quality search (API key)');
+                    return i18n('Custom advanced search');
+                },
+                needsFunctionCalling: () => Boolean(getSettings().enabled),
+                alerts: () => {
+                    const tier = detectSearchTier(getSettings());
+                    if (tier === 'pro-key' && !hasConfiguredSecret('api_key_tavily')) {
+                        return [{
+                            id: 'missing-key',
+                            text: () => i18n('Tavily search API key is not configured yet'),
+                            action: {
+                                label: () => i18n('Configure Search API Key'),
+                                run: () => {
+                                    const btn = document.createElement('div');
+                                    btn.className = 'manage-api-keys';
+                                    btn.dataset.key = 'api_key_tavily';
+                                    btn.style.display = 'none';
+                                    document.body.append(btn);
+                                    btn.click();
+                                    btn.remove();
+                                },
+                            },
+                        }];
+                    }
+                    return [];
+                },
+                capture: () => {
+                    const s = getSettings();
+                    return { enabled: Boolean(s.enabled), preRequestEnabled: Boolean(s.preRequestEnabled), provider: String(s.provider || 'ddg') };
+                },
+                restore: (_store, patch) => {
+                    const s = getSettings();
+                    for (const key of ['enabled', 'preRequestEnabled', 'provider']) {
+                        if (!Object.hasOwn(patch, key)) continue;
+                        if (patch[key] === undefined) delete s[key];
+                        else s[key] = patch[key];
+                    }
+                    void syncSharedLorebookForCurrentChat(getContext());
+                    saveSettingsDebounced();
+                    emitter.emit();
+                },
+                check: () => {
+                    const s = getSettings();
+                    const missing = [];
+                    if (typeof s.enabled !== 'boolean') missing.push('search_tools.enabled');
+                    if (typeof s.preRequestEnabled !== 'boolean') missing.push('search_tools.preRequestEnabled');
+                    if (typeof s.provider !== 'string') missing.push('search_tools.provider');
+                    return { ok: missing.length === 0, missing };
+                },
+            },
             hooks: {
+                wasConfiguredAtStartup: (read) => read(MODULE_NAME) !== undefined && read(MODULE_NAME) !== null,
                 runPanelProducer: () => Boolean(getSettings().preRequestEnabled),
                 // the pre-request agent searches even when the tools are not exposed to the main model
                 isActive: () => Boolean(getSettings().enabled || getSettings().preRequestEnabled),

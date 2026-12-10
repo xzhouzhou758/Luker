@@ -4,7 +4,7 @@
 
 儲存庫內參考實作：
 
-- `public/scripts/extensions/memory-graph/settings-def.js`、`orchestrator/settings-def.js` — 完整的 `registerSettings` 宣告，含 `store`、`status`、`describe`
+- `public/scripts/extensions/memory-graph/settings-def.js`、`orchestrator/settings-def.js` — 完整的 `registerSettings` 宣告，含 `store`、`status`、`describe`、`quickTiers`
 - `public/scripts/extensions/memory-graph/lens/index.js` — 工作區（`'memory'`）、問答資料來源、建議規則與迭代目標
 - `public/scripts/extensions/orchestrator/lens/index.js` — 工作區（`'orch'`）、問答資料來源、建議規則與迭代目標
 - `public/scripts/extensions/stable-diffusion/lens/index.js` — 工作區（`'sd'`）、問答資料來源、建議規則與迭代目標
@@ -32,10 +32,10 @@ if (wb) {
 
 ```ts
 wb.open(opts?: {
-    page?: 'home' | 'ask' | 'ai' | 'hist' | 'plugins' | 'settings' | `ws:${string}`;
+    page?: 'simple' | 'home' | 'ask' | 'ai' | 'hist' | 'api' | 'plugins' | 'settings' | `ws:${string}`;
     ws?: string;       // 工作區 id（導航至 ws:<id>），或在 page === 'ai' 時指定迭代目標 id
     settings?: string; // 開啟 page: 'plugins' 時自動展開並捲動定位的擴充套件設定宣告 id
-    chrome?: 'full' | 'focused'; // 視窗外觀模式（'focused' 在單一工作區或 AI 檢視下隱藏左側欄）
+    chrome?: 'full' | 'focused'; // 視窗外觀模式（'focused' 在單一工作區或 AI 視圖下隱藏左側欄）
     subview?: string;  // 工作區子視圖，例如 'run'、'graph'、'schema'
     runKey?: string;   // 例如 'orchestrator:<runId>'，跳轉至特定執行記錄
     scope?: string;    // 例如 'global' | 'character' | 'preset' | 'chat'
@@ -214,7 +214,7 @@ const unregister = wb.registerSuggestRuleProvider({
 
 ## 註冊設定介面
 
-`registerSettings(def)` 會將擴充套件的一份設定宣告放入工作台的**擴充套件設定**頁（`page: 'plugins'`）。一份宣告、兩套渲染器：工作台以自家元件渲染，`lens-shared/settings-schema/native.js` 則在 Luker 原生擴充套件抽屜中渲染同一份宣告。兩端共用同一套驗證、狀態與顯隱邏輯。
+`registerSettings(def)` 會將擴充套件的一份設定宣告放入工作台的擴充套件設定頁、簡易版首頁與問問助手。一份宣告、兩套渲染器：工作台以自家元件渲染，`lens-shared/settings-schema/native.js` 則在 Luker 原生擴充套件抽屜中渲染同一份宣告。兩端共用同一套驗證、狀態與顯隱邏輯。
 
 ```js
 const handle = wb.registerSettings({
@@ -230,7 +230,7 @@ const handle = wb.registerSettings({
 `registerSettings` 不會拋出例外，遇下列情況時回傳 `null`：
 
 - 宣告不是物件，`apiVersion` 缺失、非正整數，或高於 `wb.settingsApiVersion`；
-- `id`、`title`、`store.get`、`store.set`、`groups` 缺失或格式錯誤，分組或欄位 id 重複，欄位類型未知，或 `hooks` 不合法（原因會透過 `console.warn` 輸出）；
+- `id`、`title`、`store.get`、`store.set`、`groups` 缺失或格式錯誤，分組或欄位 id 重複，欄位類型未知，或 `quickTiers` / `hooks` 不合法（原因會透過 `console.warn` 輸出）；
 - 該 `id` 已被另一個宣告物件註冊。
 
 控制代碼為 `{ id, unregister(), refresh(), open(opts?) }`；`open()` 會開啟工作台擴充套件頁並定位至該宣告。
@@ -288,6 +288,7 @@ export const SETTINGS_DEF = {
 | `help` | 放進 `?` 彈窗的說明，不會在控制項下方堆疊小字 |
 | `describe(state)` | 隨設定變化的動態說明（例如「目前每 2 輪擷取一次」）。兩套渲染器皆會顯示於標籤列與 `?` 彈窗中；分組也支援 `describe` |
 | `visibleWhen(state)` / `disabledWhen(state)` | 條件顯示 / 條件停用 |
+| `simple` | 為 `true` 時在工作台簡易版中亦會顯示 |
 | `options` | `segment` / `select` 的 `{ value, label }` 陣列，或 `(state) => 陣列` |
 | `min`、`max`、`step`、`placeholder`、`rows` | 控制項參數 |
 | `profileKind` | `connection-profile` 的類型：`'chat'`（預設）、`'embedding'`、`'rerank'` |
@@ -316,12 +317,41 @@ store: {
 
 `createObjectStore({ root, save?, write?, read? })`（由 `lens-shared/settings-schema/core.js` 與 `index.js` 匯出）可基於你自己的設定物件建立此類 store。`write(path, value, root)` 可攔截特定路徑以執行自有副作用（處理完成回傳 `true`）；`read(path, root)` 可回應計算路徑（回傳 `undefined` 表示交由預設讀取）。回傳的 store 亦提供 `emit()`。
 
+## 簡易版快捷檔位（quickTiers）
+
+`def.quickTiers` 讓工作台的簡易版首頁、開箱方案、問問助手的「改檔位」動作與方案自檢都能操作你的擴充套件，而無需知曉其內部設定鍵名。
+
+```js
+SETTINGS_DEF.quickTiers = {
+    label: 'My Extension',
+    tiers: [
+        { id: 'off',  label: 'Off',  apply: (store) => store.set('enabled', false) },
+        { id: 'low',  label: 'Light', apply: (store) => { store.set('enabled', true); store.set('interval', 6); } },
+        { id: 'high', label: 'Fine',  apply: (store) => { store.set('enabled', true); store.set('interval', 1); } },
+    ],
+    // Must return the id of the tier whose settings are currently in effect, or ''.
+    detect: (store) => {
+        if (!store.get('enabled')) return 'off';
+        const n = store.get('interval');
+        return n === 6 ? 'low' : n === 1 ? 'high' : '';
+    },
+};
+```
+
+規則：
+
+- 至少兩檔。每檔有 `id`、`label`、`apply(store)`；可選 `status`、`hidden`、`requires`（該檔依賴的其他宣告 id）。
+- `detect(store)` 必須是 `apply` 的反函式：執行某一檔的 `apply(store)` 後，`detect(store)` 需回傳該檔的 id；設定不符合任何一檔時回傳 `''`（介面顯示「自訂」）。
+- `offTier` 指定「關閉」檔（宣告了 `'off'` 檔時預設即為它）。
+- 可選：`describe`、`facets`（帶各自 `apply` / `detect` 的額外維度）、`capture` + `restore`（必須同時宣告）、`check`、`alerts`、`needsFunctionCalling`、`help`、`openLabel`、`actions`。
+- `core.js` 中的輔助函式：`detectQuickTier(def)`、`applyQuickTier(def, tierId)`、`describeQuickTiers(def)`。
+
 ## 回退約定
 
 工作台可能不存在（未安裝、已停用、介面版本過舊或拒絕了宣告）。此時擴充套件仍須保持完整可用：
 
 1. 僅透過 `getExtensionApi('workbench')?.…` 存取工作台，將 `null` / `undefined` / 回傳 `null` 的控制代碼均視為「沒有工作台」。
-2. 設定宣告保留在自己的擴充套件內，註冊失敗時改用原生介面渲染：`renderNativeSettings(def, host)`，或直接使用 `mountExtensionSettings(def, { host })` 由它完成整套判斷。
+2. 設定宣告保留在自己的擴充套件內，註冊失敗時改用原生介面呈現：`renderNativeSettings(def, host)`，或直接使用 `mountExtensionSettings(def, { host })` 由它完成整套判斷。
 3. 註冊成功後，原生抽屜僅保留一行「在工作台中開啟」，不重複顯示設定。
 4. 切勿匯入工作台擴充套件目錄內的任何檔案；一律透過 `getExtensionApi('workbench')` 存取工作台。
 5. 擴充套件卸載時呼叫 `unregister()` / `destroy()`。若需在執行期回應工作台的出現或消失，請重新執行掛載邏輯。
@@ -329,7 +359,7 @@ store: {
 ## 查詢、訂閱與偏好
 
 - `wb.getWorkspaces({ enabledOnly? })`、`wb.getIterateTargets()`、`wb.getAskProviders()`、`wb.getSuggestRuleProviders()`
-- `wb.getSettingsDefs({ withHook? })` — 按 `order` 排序的已註冊設定宣告；`wb.getSettingsDef(id)` — 單筆宣告，不存在時回傳 `null`
+- `wb.getSettingsDefs({ withQuickTiers?, withHook? })` — 按 `order` 排序的已註冊設定宣告；`wb.getSettingsDef(id)` — 單筆宣告，不存在時回傳 `null`
 - `wb.collapse()` — 視窗已開啟時將其收起（回傳布林值）
 - `wb.subscribe(listener)` — 註冊或設定變更時觸發，回傳 `unsubscribe()`；`wb.notify()` 通知工作台重新讀取全部內容
 - `wb.getUiMode()` / `wb.setUiMode(mode)` / `wb.onUiModeChange(fn)` — `'simple'` 或 `'advanced'`
@@ -362,10 +392,17 @@ export const SETTINGS_DEF = {
         id: 'basic',
         title: 'Basics',
         fields: [
-            { key: 'interval', type: 'number', label: 'Run every N turns', min: 1, max: 20,
+            { key: 'interval', type: 'number', label: 'Run every N turns', min: 1, max: 20, simple: true,
               describe: (s) => `Currently every ${s.interval} turn(s)` },
         ],
     }],
+    quickTiers: {
+        tiers: [
+            { id: 'off', label: 'Off', apply: (st) => st.set('enabled', false) },
+            { id: 'on', label: 'On', apply: (st) => { st.set('enabled', true); st.set('interval', 2); } },
+        ],
+        detect: (st) => (!st.get('enabled') ? 'off' : st.get('interval') === 2 ? 'on' : ''),
+    },
 };
 ```
 

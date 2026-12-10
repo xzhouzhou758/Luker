@@ -8,11 +8,13 @@
 import { createObjectStore } from '../../lens-shared/settings-schema/core.js';
 import { mountExtensionSettings } from '../../lens-shared/settings-schema/index.js';
 import { openWorkspaceInPopup } from '../../lens-shared/workspace-popup.js';
+import { getCharacterSavedExecutionModeByAvatar } from './character-overrides.js';
 import { ORCH_EXECUTION_MODES } from './defaults.js';
 import { i18n, i18nFormat } from './i18n.js';
 import { modeInfo } from './lens/i18n.js';
 import { createOrchWorkspace } from './lens/index.js';
 import { ORCH_PRESET_MODES } from './preset-modes.js';
+import { applyOrchestratorTier, detectOrchestratorTier } from './lens/simple-presets.js';
 import { notifyOrchSettingsChanged, subscribeOrchSettings } from './settings-events.js';
 import { invalidateSkillInventory } from './skill-resolution.js';
 
@@ -26,10 +28,16 @@ const ORCH_AI_SLOTS = Object.freeze([
     },
 ]);
 
+function orchestratorWasConfiguredAtStartup(readStartup) {
+    const value = readStartup('orchestrator');
+    return value !== undefined && value !== null;
+}
+
 const MODULE_NAME = 'orchestrator';
 const ctx = () => globalThis.Luker?.getContext?.();
 const T = (text) => () => i18n(text);
 const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 
 function settingsRoot() {
     const c = ctx();
@@ -44,6 +52,16 @@ const objectStore = createObjectStore({
     save: () => ctx()?.saveSettingsDebounced?.(),
 });
 
+function releaseMemoryGraphIfUnmanaged() {
+    const s = settingsRoot();
+    if (!s?.enabled || String(s.executionMode || '') !== 'director') {
+        const mgApi = ctx()?.getExtensionApi?.('memory-graph');
+        if (mgApi?.isManagedByOrchestration?.()) {
+            mgApi.setManagedByOrchestration?.(false);
+        }
+    }
+}
+
 /** The store the orchestrator hands to its settings declaration. */
 export const orchestratorSettingsStore = Object.freeze({
     get: (path) => objectStore.get(path),
@@ -53,6 +71,7 @@ export const orchestratorSettingsStore = Object.freeze({
             objectStore.set('singleAgentModeEnabled', String(value || '') === 'single');
             invalidateSkillInventory();
         }
+        releaseMemoryGraphIfUnmanaged();
         notifyOrchSettingsChanged();
     },
     subscribe(listener) {
@@ -94,12 +113,27 @@ function capsuleRoles() {
 
 const atDepth = (s) => Number(s.capsuleInjectPosition) === Number(ctx()?.constants?.wiPosition?.atDepth);
 
+const TIER_STATUS = {
+    'light-guide': T('Light Story Guide'),
+    'director-standard': T('Standard Director Stage'),
+    'director-memory': T('Auto Memory Director'),
+};
+
 function describeStatus(s) {
     if (!s.enabled) return i18n('Off');
     const mode = String(s.executionMode || 'loop');
     const preset = presetOptions(mode).find(o => o.value === s.get(`activePresetIds.${mode}`));
     return preset ? i18nFormat('${0} · ${1}', modeInfo(mode).label, preset.label) : modeInfo(mode).label;
 }
+
+function currentAvatar() {
+    const c = ctx();
+    if (!c || c.groupId) return '';
+    const ch = Array.isArray(c.characters) ? c.characters[c.characterId] : null;
+    return String(ch?.avatar || '').trim();
+}
+
+const CAPTURE_FIELDS = Object.freeze(['enabled', 'executionMode', 'singleAgentModeEnabled', 'activePresetIds.loop', 'activePresetIds.director']);
 
 const workspace = createOrchWorkspace({ isEnabled: () => true, advancedOnly: false });
 
@@ -192,12 +226,58 @@ export const ORCHESTRATOR_SETTINGS_DEF = Object.freeze({
             run: () => openWorkspaceInPopup(workspace, { title: i18n('Orchestration') }),
         },
     ],
+    quickTiers: {
+        label: T('Orchestration Boost'),
+        openLabel: T('Plot notes'),
+        help: T('Dispatches background scouts and directors before replying. Higher Token usage — pair with a fast budget Background Helper API.'),
+        tiers: [
+            { id: 'off', label: T('Off (Simple)'), status: T('Not enabled'), apply: () => applyOrchestratorTier('off') },
+            { id: 'light-guide', label: T('Light guide'), status: TIER_STATUS['light-guide'], apply: () => applyOrchestratorTier('light-guide') },
+            { id: 'director-standard', label: T('Director mode'), status: TIER_STATUS['director-standard'], apply: () => applyOrchestratorTier('director-standard') },
+            { id: 'director-memory', label: T('Memory director'), status: TIER_STATUS['director-memory'], requires: ['memory-graph'], apply: () => applyOrchestratorTier('director-memory') },
+        ],
+        detect: () => detectOrchestratorTier(),
+        describe: () => {
+            const tier = detectOrchestratorTier();
+            if (tier === 'off') return i18n('Not enabled');
+            return TIER_STATUS[tier] ? TIER_STATUS[tier]() : i18n('Custom advanced orchestration');
+        },
+        capture: (store, { owner = 'global', previous = {} } = {}) => {
+            const out = {};
+            for (const key of CAPTURE_FIELDS) out[key] = clone(store.get(key));
+            // 自带编排模式的角色卡会临时改写全局 executionMode：回存全局时沿用原全局值，避免污染其他卡
+            const avatar = currentAvatar();
+            if (owner === 'global' && avatar && previous?.executionMode && getCharacterSavedExecutionModeByAvatar(ctx(), avatar)) {
+                out.executionMode = previous.executionMode;
+            }
+            return out;
+        },
+        restore: (_store, patch) => {
+            for (const [key, value] of Object.entries(patch || {})) {
+                if (!CAPTURE_FIELDS.includes(key)) continue;
+                objectStore.set(key, clone(value));
+            }
+            releaseMemoryGraphIfUnmanaged();
+            notifyOrchSettingsChanged();
+        },
+        check: (store) => {
+            const missing = [];
+            const want = [['enabled', 'boolean'], ['executionMode', 'string'], ['singleAgentModeEnabled', 'boolean'], ['activePresetIds', 'object']];
+            for (const [key, type] of want) {
+                const value = store.get(key);
+                if (value === undefined || value === null || typeof value !== type) missing.push(`orchestrator.${key}`);
+            }
+            return { ok: missing.length === 0, missing };
+        },
+    },
     hooks: {
+        wasConfiguredAtStartup: orchestratorWasConfiguredAtStartup,
         aiSlots: ORCH_AI_SLOTS,
         runPanelProducer: (store) => Boolean(store.get('enabled')),
         askSnapshot: (store) => ({
             enabled: Boolean(store.get('enabled')),
             executionMode: String(store.get('executionMode') || ''),
+            tier: detectOrchestratorTier() || 'custom',
         }),
     },
 });

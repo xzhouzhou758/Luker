@@ -4,7 +4,7 @@ The Workbench is a built-in extension (`public/scripts/extensions/workbench/`, `
 
 In-tree reference implementations:
 
-- `public/scripts/extensions/memory-graph/settings-def.js` and `orchestrator/settings-def.js` — full `registerSettings` declarations with `store`, `status`, `describe`
+- `public/scripts/extensions/memory-graph/settings-def.js` and `orchestrator/settings-def.js` — full `registerSettings` declarations with `store`, `status`, `describe`, `quickTiers`
 - `public/scripts/extensions/memory-graph/lens/index.js` — workspace (`'memory'`), Ask provider, SuggestRule provider and iterate targets
 - `public/scripts/extensions/orchestrator/lens/index.js` — workspace (`'orch'`), Ask provider, SuggestRule provider and iterate target
 - `public/scripts/extensions/stable-diffusion/lens/index.js` — workspace (`'sd'`), Ask provider, SuggestRule provider and iterate target
@@ -32,7 +32,7 @@ All `register*` methods are order-independent and idempotent by `id` (re-registe
 
 ```ts
 wb.open(opts?: {
-    page?: 'home' | 'ask' | 'ai' | 'hist' | 'plugins' | 'settings' | `ws:${string}`;
+    page?: 'simple' | 'home' | 'ask' | 'ai' | 'hist' | 'api' | 'plugins' | 'settings' | `ws:${string}`;
     ws?: string;       // workspace id (navigates to ws:<id>) or iterate target id when page === 'ai'
     settings?: string; // extension settings declaration id to expand and scroll to on page: 'plugins'
     chrome?: 'full' | 'focused'; // window chrome mode ('focused' hides the left rail for a workspace or AI view)
@@ -214,7 +214,7 @@ Supported action shapes in `actions`:
 
 ## Registering a settings screen
 
-`registerSettings(def)` puts one extension settings declaration into the Workbench **Extensions** (`page: 'plugins'`) settings page. One declaration, two renderers: the Workbench renders it with its own components, and `lens-shared/settings-schema/native.js` renders the same declaration in Luker's native extension drawer. Both share the same validation, state and visibility logic.
+`registerSettings(def)` puts one extension settings declaration into the Workbench plugin settings page, the Simple home page and the Ask assistant. One declaration, two renderers: the Workbench renders it with its own components, and `lens-shared/settings-schema/native.js` renders the same declaration in Luker's native extension drawer. Both share the same validation, state and visibility logic.
 
 ```js
 const handle = wb.registerSettings({
@@ -230,7 +230,7 @@ const handle = wb.registerSettings({
 `registerSettings` never throws. It returns `null` when:
 
 - the declaration is not an object, `apiVersion` is missing, not a positive integer, or higher than `wb.settingsApiVersion`;
-- `id`, `title`, `store.get`, `store.set` or `groups` are missing or malformed, a group or field id is duplicated, a field type is unknown, or a `hooks` block is invalid (the reasons are logged with `console.warn`);
+- `id`, `title`, `store.get`, `store.set` or `groups` are missing or malformed, a group or field id is duplicated, a field type is unknown, or a `quickTiers` / `hooks` block is invalid (the reasons are logged with `console.warn`);
 - the `id` is already registered by a different declaration object.
 
 The handle is `{ id, unregister(), refresh(), open(opts?) }`. `open()` opens the Workbench plugin page on this declaration.
@@ -288,6 +288,7 @@ Common field properties:
 | `help` | Explanation shown in the `?` popup, never as small text under the control |
 | `describe(state)` | Live one-line description that changes with the settings (for example "Currently every 2 turns"). Shown on the label row and in the `?` popup, in both renderers. Groups accept `describe` too |
 | `visibleWhen(state)` / `disabledWhen(state)` | Conditional display / disabling |
+| `simple` | `true` to also show the field in the Workbench Simple edition |
 | `options` | Array or `(state) => array` of `{ value, label }` for `segment` / `select` |
 | `min`, `max`, `step`, `placeholder`, `rows` | Control parameters |
 | `profileKind` | `'chat'` (default), `'embedding'` or `'rerank'` for `connection-profile` |
@@ -316,6 +317,35 @@ store: {
 
 `createObjectStore({ root, save?, write?, read? })` (exported from `lens-shared/settings-schema/core.js` and `index.js`) builds such a store over a plain settings object you own. `write(path, value, root)` can intercept a path to run your own side effects (return `true` when handled); `read(path, root)` can answer computed paths (return `undefined` to fall through). The returned store also has `emit()`.
 
+## Simple edition quick tiers
+
+`def.quickTiers` lets the Workbench Simple home page, the onboarding scheme, the Ask assistant's "change tier" action and the scheme self check work with your extension without knowing its setting keys.
+
+```js
+SETTINGS_DEF.quickTiers = {
+    label: 'My Extension',
+    tiers: [
+        { id: 'off',  label: 'Off',  apply: (store) => store.set('enabled', false) },
+        { id: 'low',  label: 'Light', apply: (store) => { store.set('enabled', true); store.set('interval', 6); } },
+        { id: 'high', label: 'Fine',  apply: (store) => { store.set('enabled', true); store.set('interval', 1); } },
+    ],
+    // Must return the id of the tier whose settings are currently in effect, or ''.
+    detect: (store) => {
+        if (!store.get('enabled')) return 'off';
+        const n = store.get('interval');
+        return n === 6 ? 'low' : n === 1 ? 'high' : '';
+    },
+};
+```
+
+Rules:
+
+- At least two tiers. Each has `id`, `label` and `apply(store)`; optional `status`, `hidden`, `requires` (ids of other declarations the tier relies on).
+- `detect(store)` must be the inverse of `apply`: after `apply(store)` of a tier, `detect(store)` returns that tier's id. It returns `''` when the settings match no tier (shown as "Custom").
+- `offTier` names the "off" tier (default `'off'` if declared).
+- Optional: `describe`, `facets` (extra dimensions with their own `apply` / `detect`), `capture` + `restore` (must be declared together), `check`, `alerts`, `needsFunctionCalling`, `help`, `openLabel`, `actions`.
+- Helpers in `core.js`: `detectQuickTier(def)`, `applyQuickTier(def, tierId)`, `describeQuickTiers(def)`.
+
 ## Fallback convention
 
 The Workbench can be absent (not installed, disabled, older API, or it rejected the declaration). An extension must stay fully usable then:
@@ -329,7 +359,7 @@ The Workbench can be absent (not installed, disabled, older API, or it rejected 
 ## Inspection, subscriptions and preferences
 
 - `wb.getWorkspaces({ enabledOnly? })`, `wb.getIterateTargets()`, `wb.getAskProviders()`, `wb.getSuggestRuleProviders()`
-- `wb.getSettingsDefs({ withHook? })` — registered settings declarations sorted by `order`; `wb.getSettingsDef(id)` — one declaration or `null`
+- `wb.getSettingsDefs({ withQuickTiers?, withHook? })` — registered settings declarations sorted by `order`; `wb.getSettingsDef(id)` — one declaration or `null`
 - `wb.collapse()` — collapses the Workbench window when open (returns `boolean`)
 - `wb.subscribe(listener)` — fires whenever registrations or settings change; returns `unsubscribe()`. `wb.notify()` asks the Workbench to re-read everything.
 - `wb.getUiMode()` / `wb.setUiMode(mode)` / `wb.onUiModeChange(fn)` — `'simple'` or `'advanced'`
@@ -362,10 +392,17 @@ export const SETTINGS_DEF = {
         id: 'basic',
         title: 'Basics',
         fields: [
-            { key: 'interval', type: 'number', label: 'Run every N turns', min: 1, max: 20,
+            { key: 'interval', type: 'number', label: 'Run every N turns', min: 1, max: 20, simple: true,
               describe: (s) => `Currently every ${s.interval} turn(s)` },
         ],
     }],
+    quickTiers: {
+        tiers: [
+            { id: 'off', label: 'Off', apply: (st) => st.set('enabled', false) },
+            { id: 'on', label: 'On', apply: (st) => { st.set('enabled', true); st.set('interval', 2); } },
+        ],
+        detect: (st) => (!st.get('enabled') ? 'off' : st.get('interval') === 2 ? 'on' : ''),
+    },
 };
 ```
 
