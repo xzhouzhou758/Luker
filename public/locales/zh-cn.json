@@ -8902,5 +8902,12 @@
     "Open Studio & Draw One": "打开画室试画一张",
     "Need custom character archives, ComfyUI workflows, trigger tags, or fine sampling controls?": "需要自定义角色库、ComfyUI 工作流、触发词与精细采样参数？",
     "Switch to Advanced Edition": "切到进阶版",
-    "Switched drawing preset: ": "已切换画图预设："
+    "Switched drawing preset: ": "已切换画图预设：",
+    "Invalid backup data": "备份数据格式无效",
+    "Image generation preset payload must be an object.": "图像生成配置（payload）必须是对象。",
+    "Image generation preset pack contains no valid settings.": "图像生成预设包不包含有效配置项。",
+    "Disable auto illustration": "关闭自动插图",
+    "Image generation settings": "图像生成配置",
+    "Auto-generate illustrations": "自动生成插图",
+    "Style: ${0}": "画风：${0}"
 }

@@ -16,13 +16,17 @@ import { openBuiltinPresetViewer } from '../../lens-shared/preset-examples.js';
 import { confirmDialog } from '../../lens-shared/ui.js';
 import { createEmitter } from '../../lens-shared/settings-schema/core.js';
 import { mountExtensionSettings } from '../../lens-shared/settings-schema/index.js';
+import { restoreObjectInPlace } from '../../lens-shared/model/settings-backup.js';
+import { clampInt, deepStripSecrets, isPlainObject } from '../../lens-shared/model/pack-utils.js';
+import { createPresetRefCollector, sanitizeFeaturePresetRef } from '../../lens-shared/model/preset-refs.js';
 import { buildSearchToolsLorebookSummary, buildSearchToolsMainSummary } from './behavior-summary-models.js';
 import { SEARCH_PROVIDERS } from './providers.js';
 import { applySearchTier, detectSearchTier } from './simple-presets.js';
 
 const GEMINI_CHAT_COMPLETION_SOURCES = new Set(['makersuite', 'vertexai']);
+const VALID_PROVIDER_ID_RE = /^[a-z0-9_-]{1,40}$/i;
 const VALID_SAFE_SEARCH = new Set(['off', 'moderate', 'strict']);
-const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const VALID_PACK_PROVIDERS = new Set(SEARCH_PROVIDERS.map((p) => p.id));
 
 export function createSearchToolsSettingsUi(deps) {
     const {
@@ -747,6 +751,8 @@ export function createSearchToolsSettingsUi(deps) {
                     connection: { key: 'agentApiPresetName', kind: 'chat' },
                     preset: { key: 'agentPresetName' },
                 }],
+                backup: searchBackupHook(),
+                presetPack: searchPresetPackHook(),
                 askSnapshot: () => {
                     const s = getSettings();
                     return {
@@ -757,6 +763,149 @@ export function createSearchToolsSettingsUi(deps) {
                         lorebookDepth: s.lorebookDepth ?? null,
                     };
                 },
+            },
+        };
+    }
+
+    // ---- workbench hooks ----------------------------------------------------
+
+    function searchBackupHook() {
+        return {
+            sections: [MODULE_NAME],
+            export: () => ({ [MODULE_NAME]: JSON.parse(JSON.stringify(getSettings())) }),
+            normalize(sections, { strict = false } = {}) {
+                const block = sections[MODULE_NAME];
+                if (!isPlainObject(block)) return {};
+                const fail = () => {
+                    if (strict) throw new Error(i18n('Invalid backup data'));
+                };
+                for (const key of ['enabled', 'preRequestEnabled', 'includeWorldInfoWithPreset']) {
+                    if (block[key] !== undefined && typeof block[key] !== 'boolean') {
+                        fail();
+                        delete block[key];
+                    }
+                }
+                if (block.provider !== undefined && (typeof block.provider !== 'string' || !VALID_PROVIDER_ID_RE.test(block.provider))) {
+                    fail();
+                    delete block.provider;
+                }
+                if (block.safeSearch !== undefined && !VALID_SAFE_SEARCH.has(block.safeSearch)) {
+                    fail();
+                    delete block.safeSearch;
+                }
+                return { [MODULE_NAME]: block };
+            },
+            import(_store, sections, { preserveLocalBindings = false } = {}) {
+                if (!isPlainObject(sections[MODULE_NAME])) return;
+                const ext = getContext().extensionSettings;
+                ext[MODULE_NAME] = restoreObjectInPlace(ext[MODULE_NAME], sections[MODULE_NAME], { preserveLocalBindings });
+                void syncSharedLorebookForCurrentChat(getContext());
+                saveSettingsDebounced();
+                emitter.emit();
+            },
+            presetRefs(sections) {
+                const list = [];
+                createPresetRefCollector(list)(sections[MODULE_NAME]?.agentPresetName);
+                return list;
+            },
+            remapPresetRefs(sections, remap) {
+                const block = sections[MODULE_NAME];
+                if (isPlainObject(block) && typeof block.agentPresetName === 'string' && block.agentPresetName.trim()) {
+                    block.agentPresetName = remap(block.agentPresetName);
+                }
+            },
+            summary: (sections) => ({ enabled: Boolean(sections[MODULE_NAME]?.enabled || sections[MODULE_NAME]?.preRequestEnabled) }),
+        };
+    }
+
+    function searchPresetPackHook() {
+        return {
+            kind: 'search',
+            label: () => i18n('Web Search'),
+            validate(raw, { path, errors, stripped }) {
+                if (!isPlainObject(raw)) {
+                    errors.push({ code: 'invalid_payload', path, message: i18n('Web search preset payload must be an object.') });
+                    return null;
+                }
+                deepStripSecrets(raw, path, stripped);
+                const out = {};
+                if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled;
+                if (typeof raw.preRequestEnabled === 'boolean') out.preRequestEnabled = raw.preRequestEnabled;
+                if (typeof raw.functionCalling === 'boolean') out.functionCalling = raw.functionCalling;
+                if (raw.provider !== undefined) {
+                    const provider = String(raw.provider || '').trim().toLowerCase();
+                    if (!VALID_PACK_PROVIDERS.has(provider)) {
+                        errors.push({
+                            code: 'invalid_search_provider',
+                            path: `${path}.provider`,
+                            message: i18nFormat('Unsupported search engine: ${0}', String(raw.provider ?? '')),
+                        });
+                        return null;
+                    }
+                    out.provider = provider;
+                }
+                if (raw.defaultMaxResults !== undefined) {
+                    out.defaultMaxResults = clampInt(raw.defaultMaxResults, 1, 20, DEFAULT_SETTINGS.defaultMaxResults ?? 8);
+                }
+                if (raw.defaultVisitMaxChars !== undefined) {
+                    out.defaultVisitMaxChars = clampInt(raw.defaultVisitMaxChars, 0, 50000, DEFAULT_SETTINGS.defaultVisitMaxChars ?? 4000);
+                }
+                if (isPlainObject(raw.presetBindings)) {
+                    const agent = sanitizeFeaturePresetRef(raw.presetBindings.agent);
+                    if (agent) out.presetBindings = { agent };
+                }
+                if (Object.keys(out).length === 0) {
+                    errors.push({ code: 'empty_search_payload', path, message: i18n('Web search preset pack contains no valid settings.') });
+                    return null;
+                }
+                return out;
+            },
+            extract() {
+                const st = getSettings();
+                const rawProvider = String(st.provider || 'ddg').trim().toLowerCase();
+                const out = {
+                    enabled: Boolean(st.enabled),
+                    preRequestEnabled: Boolean(st.preRequestEnabled),
+                    provider: VALID_PACK_PROVIDERS.has(rawProvider) ? rawProvider : 'ddg',
+                    functionCalling: Boolean(getContext()?.chatCompletionSettings?.function_calling),
+                    defaultMaxResults: clampInt(st.defaultMaxResults, 1, 20, DEFAULT_SETTINGS.defaultMaxResults ?? 8),
+                    defaultVisitMaxChars: clampInt(st.defaultVisitMaxChars, 0, 50000, DEFAULT_SETTINGS.defaultVisitMaxChars ?? 4000),
+                };
+                const agentRef = sanitizeFeaturePresetRef(st.agentPresetName);
+                if (agentRef) out.presetBindings = { agent: agentRef };
+                return out;
+            },
+            apply(_store, s, { remapPresetRef = (n) => n, isApplicablePresetRef = () => true } = {}) {
+                const st = getSettings();
+                if (typeof s.enabled === 'boolean') st.enabled = s.enabled;
+                if (typeof s.preRequestEnabled === 'boolean') st.preRequestEnabled = s.preRequestEnabled;
+                if (s.provider) st.provider = s.provider;
+                if (s.defaultMaxResults !== undefined) st.defaultMaxResults = s.defaultMaxResults;
+                if (s.defaultVisitMaxChars !== undefined) st.defaultVisitMaxChars = s.defaultVisitMaxChars;
+                if (s.presetBindings?.agent) {
+                    const mapped = remapPresetRef(s.presetBindings.agent);
+                    if (isApplicablePresetRef(mapped)) st.agentPresetName = mapped;
+                }
+                void syncSharedLorebookForCurrentChat(getContext());
+                saveSettingsDebounced();
+                emitter.emit();
+                return typeof s.functionCalling === 'boolean' ? { functionCalling: s.functionCalling } : null;
+            },
+            describe(s) {
+                if (s.enabled === false && s.preRequestEnabled !== true) return i18n('Disable web search');
+                const providerDef = s.provider ? SEARCH_PROVIDERS.find((p) => p.id === s.provider) : null;
+                const providerLabel = providerDef ? i18n(providerDef.label) : (s.provider || i18n('Enabled'));
+                return s.functionCalling ? `${providerLabel} · ${i18n('With function calling')}` : providerLabel;
+            },
+            presetRefs: (payload) => [payload?.presetBindings?.agent].filter(Boolean),
+            readFeature: () => Boolean(getSettings().enabled || getSettings().preRequestEnabled),
+            writeFeature: (_store, enabled) => {
+                const st = getSettings();
+                st.enabled = Boolean(enabled);
+                if (!enabled) st.preRequestEnabled = false;
+                void syncSharedLorebookForCurrentChat(getContext());
+                saveSettingsDebounced();
+                emitter.emit();
             },
         };
     }

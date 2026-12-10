@@ -301,7 +301,7 @@ Common field properties:
 
 `links` entries are `{ label, icon?, workspace?, open?, run? }`: the Workbench opens the workspace registered with `registerWorkspace`; the native renderer shows a button that calls `run` (or opens the Workbench workspace when available).
 
-`hooks` is an optional object for deeper Workbench integration: `wasConfiguredAtStartup()`, `runPanelProducer()`, `askSnapshot()`, `isActive(store)` (whether the feature runs at all when that is more than the master switch), and `aiSlots` (AI connection / preset slots). Unknown top-level properties are ignored.
+`hooks` is an optional object for deeper Workbench integration: `wasConfiguredAtStartup()`, `runPanelProducer()`, `askSnapshot()`, `isActive(store)` (whether the feature runs at all when that is more than the master switch), `aiSlots` (AI connection / preset slots), `backup` and `presetPack`. Unknown top-level properties are ignored.
 
 ### The store adapter
 
@@ -365,6 +365,7 @@ The Workbench can be absent (not installed, disabled, older API, or it rejected 
 - `wb.getUiMode()` / `wb.setUiMode(mode)` / `wb.onUiModeChange(fn)` — `'simple'` or `'advanced'`
 - `wb.getEntryMode()` / `wb.setEntryMode(mode)` — `'topbar'`, `'pill'` or `'menu'`
 - `wb.getAiAssignment(role)` — `{ connection, preset, defaultConnection, defaultPreset }` the user assigned to a Workbench role (`'memory'`, `'orch'`, `'sd'`, ...)
+- `wb.presetPacks` — `{ CHANGED_EVENT, renderCustomSection(opts), clearActive(kind, ctx?) }` for saved feature-preset packs
 
 ## Complete example
 

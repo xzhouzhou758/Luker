@@ -23,9 +23,19 @@ import {
     nearestSimplePresetBundle,
 } from '../simple-presets.js';
 import { listQuickTierChoices, offTierOf, resolveText } from '../../../lens-shared/settings-schema/core.js';
+import {
+    openExportPresetModal,
+    openImportPresetModal,
+    renderCustomPackSection,
+} from '../presets/preset-pack-modal.js';
 import { getSessionFreshProbe } from '../model/simple-state.js';
 import { classifyConnectionError } from '../model/connection-test.js';
 import { createApiSettingsPage } from './api-settings.js';
+import {
+    PRESET_PACKS_CHANGED_EVENT,
+    listCustomPresetPacks,
+    setActiveCustomPackId,
+} from '../presets/preset-pack.js';
 
 const WIZARD_STEPS = 3;
 
@@ -222,6 +232,7 @@ export function createSimpleHomePage(app) {
         const activeId = near?.exact ? near.id : '';
         const nearId = near && !near.exact ? near.id : '';
         const health = app.setupHealth?.() || null;
+        const liveCtx = getCtx();
 
         const cards = SIMPLE_PRESET_BUNDLES.map((bundle) => {
             const active = bundle.id === activeId;
@@ -257,6 +268,7 @@ export function createSimpleHomePage(app) {
                     }
                     void Promise.resolve(app.applySimplePreset?.(bundle.id)).then((applied) => {
                         if (!applied) return;
+                        setActiveCustomPackId(getCtx(), 'bundle', '');
                         app.toast(i18nFormat('Applied preset "${0}"', applied.title()));
                         if (el.isConnected) paint();
                     }).catch((err) => {
@@ -275,6 +287,61 @@ export function createSimpleHomePage(app) {
         });
         const brokenBundles = SIMPLE_PRESET_BUNDLES.filter(b => health?.bundles?.[b.id] && !health.bundles[b.id].ok);
 
+        const ensureBeforeCustomPackApply = () => {
+            app.backups?.ensureAutoBackup?.({ reason: i18n('Before applying custom preset pack') });
+        };
+
+        const importBtn = button(
+            i18n('Import preset'),
+            () => {
+                openImportPresetModal({
+                    ctx: getCtx(),
+                    expectedKind: 'bundle',
+                    registry: app.registry || null,
+                    runExclusiveWrite: app.runExclusiveWrite,
+                    toast: (msg, opts) => app.toast?.(msg, opts),
+                    onSaved: () => { if (el.isConnected) paint(); },
+                    onBeforeApply: ensureBeforeCustomPackApply,
+                    onApplied: () => {
+                        app.reload?.();
+                        if (el.isConnected) paint();
+                    },
+                });
+            },
+            { iconName: 'upload', small: true, ghost: true },
+        );
+        importBtn.dataset.shAction = 'import-preset';
+
+        const exportBtn = button(
+            i18n('Export bundle'),
+            () => openExportPresetModal({
+                ctx: getCtx(),
+                kind: 'bundle',
+                toast: (msg, opts) => app.toast?.(msg, opts),
+            }),
+            { iconName: 'download', small: true, ghost: true },
+        );
+        exportBtn.dataset.shAction = 'export-preset';
+
+        const customPacks = listCustomPresetPacks(liveCtx, null);
+        let customNode = null;
+        if (customPacks.length > 0) {
+            customNode = renderCustomPackSection({
+                ctx: liveCtx,
+                kind: 'bundle',
+                showAllInBundle: true,
+                registry: app.registry || null,
+                runExclusiveWrite: app.runExclusiveWrite,
+                toast: (msg, opts) => app.toast?.(msg, opts),
+                onBeforeApply: ensureBeforeCustomPackApply,
+                onApplied: () => {
+                    app.reload?.();
+                    if (el.isConnected) paint();
+                },
+                onChanged: () => { if (el.isConnected) paint(); },
+            });
+        }
+
         const comboPill = nearId
             ? pillTag(i18nFormat('Custom setup · Based on "${0}" · ${1} changed', SIMPLE_PRESET_BUNDLES.find(b => b.id === nearId)?.title() || '', near.changed), 'warn')
             : null;
@@ -289,14 +356,17 @@ export function createSimpleHomePage(app) {
                         { label: i18n('Custom setup:'), text: i18n('After you switch a feature by hand, the closest preset is outlined and marked with how many items differ from it.') },
                         { label: i18n('Remember for this card:'), text: i18n('Ties the current presets and feature levels to this character card. Switching to it later switches the setup automatically, and cards without a remembered setup use the shared one. Per-chat director overrides are never touched.') },
                         { label: i18n('One-click safe switch:'), text: i18n('Switching bundles never deletes your chat history, saved memory nodes, character cards, or API keys.') },
+                        { label: i18n('Auto-backup protection:'), text: i18n('Your previous setup is backed up automatically before switching and can be restored anytime in Backups & History.') },
                         { label: i18n('Back to recommended setup:'), text: i18n('Use the button in Backups & History to return to "Long Story Memory" with the other features at clean defaults. It can be undone.') },
                         ...(brokenBundles.length
                             ? [{ label: i18n('Needs update:'), text: i18nFormat('Some settings these presets rely on were not found in this Luker version, so they cannot be applied right now to avoid a half-applied setup. Affected: ${0}. Missing: ${1}', brokenBundles.map(b => b.title()).join(', '), [...new Set(brokenBundles.flatMap(b => health.bundles[b.id].missing))].join(', ')) }]
                             : []),
+                        { label: i18n('Share & import:'), text: i18n('Use Import preset or Export bundle to share setups as .json files with zero credentials leaked.') },
                     ]),
                     comboPill),
-                h('div', { class: 'wb-sh-sec-acts' }, cardBindingButton())),
-            h('div', { class: 'wb-sh-presets' }, cards));
+                h('div', { class: 'wb-sh-sec-acts' }, cardBindingButton(), importBtn, exportBtn)),
+            h('div', { class: 'wb-sh-presets' }, cards),
+            customNode);
     }
 
     function featureCard(def, health, ctrl) {
@@ -644,6 +714,7 @@ export function createSimpleHomePage(app) {
                     }
                     void Promise.resolve(app.applySimplePreset?.(bundle.id)).then((applied) => {
                         if (!applied) return;
+                        setActiveCustomPackId(getCtx(), 'bundle', '');
                         closeWizard();
                         app.toast(i18nFormat('All set — applied preset "${0}"', applied.title()));
                     }).catch((err) => {
@@ -710,6 +781,11 @@ export function createSimpleHomePage(app) {
             wizardStep = 0;
         }
     }
+
+    const onPacksChanged = () => {
+        if (el.isConnected && !wizardOpen) paint();
+    };
+    globalThis.addEventListener?.(PRESET_PACKS_CHANGED_EVENT, onPacksChanged);
 
     function paint() {
         syncConnectionTestState();
@@ -779,6 +855,7 @@ export function createSimpleHomePage(app) {
             connTestVersion++;
             wizardPages.main?.destroy?.();
             wizardPages.aux?.destroy?.();
+            globalThis.removeEventListener?.(PRESET_PACKS_CHANGED_EVENT, onPacksChanged);
         },
     };
 }

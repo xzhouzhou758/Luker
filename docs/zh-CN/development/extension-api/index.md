@@ -16,6 +16,7 @@
 | [角色卡替换流程](/zh-CN/development/extension-api/character-replace-flow) | 替换角色卡时运行的注册表：卡绑定保护槽位与替换后世界书动作 |
 | [UI 与弹窗](/zh-CN/development/extension-api/ui-and-popups) | 弹窗、加载器、模板、消息格式化 |
 | [工作台 API](/zh-CN/development/extension-api/workbench) | 统一工作台平台 —— 设置声明、嵌入式工作区、AI 迭代目标、问答数据源、本地建议规则 |
+| [预设包规范](/zh-CN/development/extension-api/preset-pack-spec) | 可分享的 `luker-preset-pack` v1 协议、安全白名单与随包功能预设规则 |
 | [迭代工具库](/zh-CN/development/extension-api/iteration-studio) | 共享 `iterationLibrary` 模块 —— runner、存储、差异对比、提案总线与世界书 / 技能 / 预设工具 |
 | [运行面板](/zh-CN/development/extension-api/run-panel) | 多步 LLM 任务的共享内存运行轨迹与悬浮运行面板 —— 轮次、流式分节、停止、导出 |
 | [插件集成](/zh-CN/development/extension-api/plugin-integration) | 正则运行时、搜索工具、扩展 API 注册表、事件系统、i18n、设置存储、调试与抓取器注册、tokenization、工具函数、符号与常量 |

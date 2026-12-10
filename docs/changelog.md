@@ -4,6 +4,13 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 ## Unreleased
 
+### Workbench
+
+- Extracted Workbench into an independent built-in extension (`public/scripts/extensions/workbench/`, `loading_order: 0`) publishing a frozen public API via `registerExtensionApi('workbench', api)`, with a shared declarative `settings-schema` renderer powering both Workbench and native extension drawers across Memory Graph, Multi-Agent Orchestrator, Image Generation, Search Tools, TTS, Card Editor Assistant, and Completion Preset Assistant.
+- Added Simple and Advanced dual modes to Workbench (defaulting to Simple mode and top-bar entry, with live switching between top-bar icon, floating pill, and wand-menu-only entry modes), featuring quick tiers, guided API setup with `/probe-models` model probing and live connection tests, feature preset import from files or URLs (`/api/presets/import-url`), shareable v1 Preset Packs (with recursive secret and executable `customTools` stripping), and local Config Backups with credential-preserving restore.
+- Upgraded Workbench Q&A to propose confirmable configuration edits with persistent undo in Change history, and added global Background auxiliary model configuration resolved via `context.resolveTaskAi`.
+- Exposed `resolveTaskAi`, `getFrontendLogsSnapshot`, and `getLastItemizedPromptParams` on `Luker.getContext()`.
+
 ### Documentation
 
 - Added the [Themes](/features/themes) guide and [Theme Authoring Guide](/development/themes) covering built-in themes, declarative palettes, per-theme font and reading typography overrides, and Custom CSS drafts.

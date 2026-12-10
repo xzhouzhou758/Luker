@@ -32,6 +32,7 @@ import {
     writeSdFlag,
 } from '../lens/simple-presets.js';
 import { setSdSettingsStore } from '../settings-store.js';
+import { createSdWorkbenchHooks } from '../workbench-hooks.js';
 import { findCharacterImageConflict } from './task.js';
 import {
     ILLUSTRATION_NUMBER_RULES,
@@ -693,42 +694,7 @@ export async function initSettingsUi({
                 return { ok: missing.length === 0, missing };
             },
         },
-        hooks: {
-            wasConfiguredAtStartup: (readStartup) => {
-                const sd = readStartup('sd');
-                if (!sd || typeof sd !== 'object' || Array.isArray(sd)) return false;
-                return isSdActive(sd)
-                    || sd.illustration?.initialized === true
-                    || (Array.isArray(sd.generationPresets?.presets) && sd.generationPresets.presets.length > 0);
-            },
-            runPanelProducer: () => Boolean(settings.enabled),
-            aiSlots: [
-                {
-                    id: 'sdIllustration',
-                    label: () => translate('Image Generation · Prompt writer'),
-                    note: () => translate('Turns story scenes into drawing prompts — a cheap fast model is enough'),
-                    connection: { key: 'preset.llm.apiPresetName', kind: 'chat' },
-                    preset: { key: 'preset.llm.llmPresetName' },
-                },
-                {
-                    id: 'sdProfileAgent',
-                    label: () => translate('Image Generation · Character profile agent'),
-                    note: () => translate('Researches character looks and reference images — empty follows the prompt writer'),
-                    connection: { key: 'preset.explorationLlm.apiPresetName', kind: 'chat' },
-                    preset: { key: 'preset.explorationLlm.llmPresetName' },
-                },
-            ],
-            askSnapshot: () => {
-                const sd = sdSettings();
-                return {
-                    illustrationEnabled: Boolean(settings.enabled),
-                    autoGenerate: Boolean(settings.autoGenerate),
-                    interactiveMode: Boolean(sd.interactive_mode),
-                    functionTool: Boolean(sd.function_tool),
-                    source: String(sd.source || ''),
-                };
-            },
-        },
+        hooks: createSdWorkbenchHooks({ context, settings, store, notify: () => emitter.emit() }),
     };
 
     const mounted = mountExtensionSettings(def, { host: '#sd_container', id: CONTAINER_ID });

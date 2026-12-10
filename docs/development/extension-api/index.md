@@ -16,6 +16,7 @@ This is the complete reference for the Luker Extension API, intended for plugin 
 | [Character Card Replace Flow](/development/extension-api/character-replace-flow) | The registries that run when a character card is replaced: card binding preservation slots and post-replace world book actions |
 | [UI & Popups](/development/extension-api/ui-and-popups) | Popups, loaders, templates, message formatting |
 | [Workbench API](/development/extension-api/workbench) | Unified Workbench platform — settings schema, embedded workspaces, AI iteration targets, Q&A providers, local suggestion rules |
+| [Preset Pack Spec](/development/extension-api/preset-pack-spec) | Shareable `luker-preset-pack` v1 schema, security allowlists, and bundled feature preset rules |
 | [Iteration Library](/development/extension-api/iteration-studio) | Shared `iterationLibrary` helpers — runner, storage, diffs, proposal bus, and lorebook/skill/preset tools |
 | [Run Panel](/development/extension-api/run-panel) | Shared in-memory run trace and floating Run Dock for multi-step LLM tasks — rounds, streaming sections, Stop, export |
 | [Plugin Integration](/development/extension-api/plugin-integration) | Regex runtime, search tools, extension API registry, event system, i18n, settings storage, debug & scraper registration, tokenization, utilities, symbols & constants |

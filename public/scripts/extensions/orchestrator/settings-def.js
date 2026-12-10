@@ -17,21 +17,12 @@ import { ORCH_PRESET_MODES } from './preset-modes.js';
 import { applyOrchestratorTier, detectOrchestratorTier } from './lens/simple-presets.js';
 import { notifyOrchSettingsChanged, subscribeOrchSettings } from './settings-events.js';
 import { invalidateSkillInventory } from './skill-resolution.js';
-
-const ORCH_AI_SLOTS = Object.freeze([
-    {
-        id: 'orchSubagent',
-        label: () => i18n('Orchestration · Sub-assistant model'),
-        note: () => i18n('Background scouts, reviewers, and notetakers in Director or Light Guide'),
-        connection: { key: 'llmNodeApiPresetName', kind: 'chat' },
-        preset: { key: 'llmNodePresetName', builtinDefault: 'agent-director' },
-    },
-]);
-
-function orchestratorWasConfiguredAtStartup(readStartup) {
-    const value = readStartup('orchestrator');
-    return value !== undefined && value !== null;
-}
+import {
+    ORCH_AI_SLOTS,
+    orchestratorBackupHook,
+    orchestratorPresetPackHook,
+    orchestratorWasConfiguredAtStartup,
+} from './workbench-hooks.js';
 
 const MODULE_NAME = 'orchestrator';
 const ctx = () => globalThis.Luker?.getContext?.();
@@ -273,6 +264,8 @@ export const ORCHESTRATOR_SETTINGS_DEF = Object.freeze({
     hooks: {
         wasConfiguredAtStartup: orchestratorWasConfiguredAtStartup,
         aiSlots: ORCH_AI_SLOTS,
+        backup: orchestratorBackupHook,
+        presetPack: orchestratorPresetPackHook,
         runPanelProducer: (store) => Boolean(store.get('enabled')),
         askSnapshot: (store) => ({
             enabled: Boolean(store.get('enabled')),

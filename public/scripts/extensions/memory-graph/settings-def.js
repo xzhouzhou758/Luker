@@ -53,41 +53,7 @@ import {
     restoreMemoryTiers,
 } from './simple-tiers.js';
 import { notifyMemorySettingsChanged, subscribeMemorySettings } from './settings-events.js';
-
-const MEMORY_AI_SLOTS = Object.freeze([
-    {
-        id: 'memoryExtract',
-        label: () => i18n('Memory Graph · Auto organize (extract)'),
-        note: () => i18n('Silently summarizes characters and plot every few turns'),
-        connection: { key: 'extractApiPresetName', kind: 'chat' },
-        preset: { key: 'extractPresetName' },
-    },
-    {
-        id: 'memoryRecall',
-        label: () => i18n('Memory Graph · Smart recall'),
-        note: () => i18n('Selects relevant past memories based on current plot'),
-        connection: { key: 'recallApiPresetName', kind: 'chat' },
-        preset: { key: 'recallPresetName' },
-    },
-    {
-        id: 'memoryEmbedding',
-        label: () => i18n('Memory Graph · Vector Embedding'),
-        note: () => i18n('Used when Memory Graph switches to vector retrieval'),
-        connection: { key: 'embeddingProfileId', kind: 'embedding' },
-    },
-    {
-        id: 'memoryRerank',
-        label: () => i18n('Memory Graph · Rerank model'),
-        note: () => i18n('Refines vector retrieval ranking (optional)'),
-        connection: { key: 'rerankProfileId', kind: 'rerank' },
-    },
-]);
-
-function memoryWasConfiguredAtStartup(readStartup) {
-    const mg = readStartup('memory_graph');
-    const lens = readStartup('memory_lens');
-    return (mg !== undefined && mg !== null) || (lens !== undefined && lens !== null);
-}
+import { MEMORY_AI_SLOTS, memoryBackupHook, memoryPresetPackHook, memoryWasConfiguredAtStartup } from './workbench-hooks.js';
 
 const ctx = () => globalThis.Luker?.getContext?.();
 const DRAWER_KEYS = new Set(MEMORY_SETTING_KEYS);
@@ -594,6 +560,8 @@ export const MEMORY_SETTINGS_DEF = Object.freeze({
     hooks: {
         wasConfiguredAtStartup: memoryWasConfiguredAtStartup,
         aiSlots: MEMORY_AI_SLOTS,
+        backup: memoryBackupHook,
+        presetPack: memoryPresetPackHook,
         askSnapshot: () => {
             const mg = getSettings();
             return {

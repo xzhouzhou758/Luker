@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### 工作台
+
+- 将工作台独立为内置扩展（`public/scripts/extensions/workbench/`，`loading_order: 0`），通过 `registerExtensionApi('workbench', api)` 暴露冻结的公开接口，并引入共享的声明式 `settings-schema` 渲染器，统一驱动记忆图、多智能体编排、图像生成、搜索工具、TTS、角色卡编辑助手与补全预设助手在工作台与原生抽屉中的设置界面。
+- 新增工作台简易版与进阶版双模式（默认简易版与顶栏图标入口，支持顶栏图标 / 悬浮胶囊 / 仅魔杖菜单三种入口免刷新切换），提供快捷档位、引导式 API 配置与模型探测（`/probe-models`）及连通性测试、文件或 URL 导入功能预设（`/api/presets/import-url`）、可安全分享的 v1 预设包（递归剥离敏感凭据与可执行 `customTools`），以及保留本机凭据的本地配置备份与还原。
+- 升级工作台「问问」支持提出待确认的配置修改提议并在改动记录中持久化撤销，同时新增全局「后台辅助模型」配置并由 `context.resolveTaskAi` 统一解析。
+- 在 `Luker.getContext()` 上新增公开 API：`resolveTaskAi`、`getFrontendLogsSnapshot` 与 `getLastItemizedPromptParams`。
+
 ### 文档
 
 - 新增了[主题系统](/zh-CN/features/themes)与[主题开发指南](/zh-CN/development/themes)文档，介绍内置主题、声明式配色、字体与阅读排版覆盖以及自定义 CSS 草稿管理。

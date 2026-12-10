@@ -7,6 +7,8 @@
 // added in later versions, existing ones keep their behaviour.
 
 import { SETTINGS_API_VERSION } from '../../lens-shared/settings-schema/core.js';
+import { renderCustomPackSection } from './presets/preset-pack-modal.js';
+import { PRESET_PACKS_CHANGED_EVENT, setActiveCustomPackId } from './presets/preset-pack.js';
 
 /** Version of the Workbench public API. */
 export const WORKBENCH_API_VERSION = 1;
@@ -78,5 +80,12 @@ export function createWorkbenchApi(registry) {
          * @returns {{ connection: string, preset: string, defaultConnection: string, defaultPreset: string }}
          */
         getAiAssignment: (role) => readAiAssignment(role),
+
+        /** Saved "feature preset" packs shown inside extension workspaces. */
+        presetPacks: Object.freeze({
+            CHANGED_EVENT: PRESET_PACKS_CHANGED_EVENT,
+            renderCustomSection: (opts) => renderCustomPackSection({ registry, ...opts }),
+            clearActive: (kind, ctx = null) => setActiveCustomPackId(ctx || globalThis.Luker?.getContext?.(), kind, ''),
+        }),
     });
 }

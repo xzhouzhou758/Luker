@@ -1496,4 +1496,32 @@ describe('sd standalone mode fallback and writeFeature preservation', () => {
         expect(containerSimple.querySelector('[data-sd-nav="characters"]')).toBeNull();
         handleSimple.destroy();
     });
+
+    test('presetPack.writeFeature(false) turns off interactive_mode/function_tool without hiding wand_visible/command_visible', async () => {
+        const { createSdWorkbenchHooks } = await import('../public/scripts/extensions/stable-diffusion/workbench-hooks.js');
+        const sdRoot = {
+            source: 'google',
+            interactive_mode: true,
+            function_tool: true,
+            wand_visible: true,
+            command_visible: true,
+            illustration: { enabled: true, autoGenerate: true },
+        };
+        const hooks = createSdWorkbenchHooks({
+            context: {
+                extensionSettings: { sd: sdRoot },
+                translate: (s) => s,
+                saveSettingsDebounced: () => {},
+            },
+            settings: sdRoot.illustration,
+            store: { set: (k, v) => { sdRoot.illustration[k] = v; } },
+            notify: () => {},
+        });
+        hooks.presetPack.writeFeature(false);
+        expect(sdRoot.illustration.autoGenerate).toBe(false);
+        expect(sdRoot.interactive_mode).toBe(false);
+        expect(sdRoot.function_tool).toBe(false);
+        expect(sdRoot.wand_visible).toBe(true);
+        expect(sdRoot.command_visible).toBe(true);
+    });
 });

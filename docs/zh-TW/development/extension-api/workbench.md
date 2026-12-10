@@ -301,7 +301,7 @@ export const SETTINGS_DEF = {
 
 `links` 項目為 `{ label, icon?, workspace?, open?, run? }`：在工作台內會開啟透過 `registerWorkspace` 註冊的工作區；原生介面則顯示按鈕並呼叫 `run`（工作台可用時改開對應工作區）。
 
-`hooks` 是可選的深度整合物件：`wasConfiguredAtStartup()`、`runPanelProducer()`、`askSnapshot()`、`isActive(store)`（功能實際是否運作中，當它不只取決於總開關時宣告）以及 `aiSlots`（AI 連線 / 預設槽）。未知的頂層屬性會被忽略。
+`hooks` 是可選的深度整合物件：`wasConfiguredAtStartup()`、`runPanelProducer()`、`askSnapshot()`、`isActive(store)`（功能實際是否運作中，當它不只取決於總開關時宣告）、`aiSlots`（AI 連線 / 預設槽）、`backup`、`presetPack`。未知的頂層屬性會被忽略。
 
 ### store 轉接器
 
@@ -365,6 +365,7 @@ SETTINGS_DEF.quickTiers = {
 - `wb.getUiMode()` / `wb.setUiMode(mode)` / `wb.onUiModeChange(fn)` — `'simple'` 或 `'advanced'`
 - `wb.getEntryMode()` / `wb.setEntryMode(mode)` — `'topbar'`、`'pill'` 或 `'menu'`
 - `wb.getAiAssignment(role)` — 使用者為工作台角色（`'memory'`、`'orch'`、`'sd'` 等）指定的 `{ connection, preset, defaultConnection, defaultPreset }`
+- `wb.presetPacks` — `{ CHANGED_EVENT, renderCustomSection(opts), clearActive(kind, ctx?) }`，用於已儲存的功能預設包
 
 ## 完整範例
 

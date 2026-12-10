@@ -10,6 +10,7 @@ import { icon } from './icons.js';
 import { button, dot } from './ui/components.js';
 import { createWindow } from './ui/window.js';
 import { loadPrefs, savePrefs } from '../../lens-shared/prefs.js';
+import { createConfigBackupStore } from './model/config-backups.js';
 import { createHistory } from './model/history.js';
 import { ASK_UNDO_KIND, executeAskActions, undoAskActionData } from './model/ask-actions.js';
 import { DEFAULT_BUNDLE_ID } from './model/simple-state.js';
@@ -255,7 +256,7 @@ export function mountWorkbench({
             [ASK_UNDO_KIND]: (data) => undoAskActionData(data, getLiveCtx(), { registry }),
         },
     });
-    const backups = null;
+    const backups = createConfigBackupStore(storage, { registry });
     const workspaceViews = new Map();
     let exclusiveWriteBusy = false;
 
@@ -312,16 +313,16 @@ export function mountWorkbench({
             false,
         ),
         applySimplePreset: (id) => runGuardedWrite(async () => {
-            backups?.ensureAutoBackup?.({ reason: i18n('Before switching preset bundle') });
+            backups.ensureAutoBackup({ reason: i18n('Before switching preset bundle') });
             return (await activeSource.applySimplePreset?.(id)) ?? null;
         }, null),
         matchSimplePreset: () => activeSource.matchSimplePreset?.() || '',
-        /** 「回到推荐设置」：先切到「长剧情防遗忘」并把其余模块恢复为干净默认值，写入可撤回的改动记录。 */
+        /** 「回到推荐设置」：先自动备份，再切到「长剧情防遗忘」并把其余模块恢复为干净默认值，写入可撤回的改动记录。 */
         async restoreRecommended() {
             const run = await app.runExclusiveWrite(async () => {
                 const ctx = getLiveCtx();
                 if (!ctx) throw new Error(i18n('Luker context is unavailable'));
-                backups?.ensureAutoBackup?.({ reason: i18n('Before going back to the recommended setup') });
+                backups.ensureAutoBackup({ reason: i18n('Before going back to the recommended setup') });
                 const res = await executeAskActions([{ kind: 'apply_bundle', bundle_id: DEFAULT_BUNDLE_ID }], ctx, { registry });
                 const changed = Array.isArray(res.undoData?.records) && res.undoData.records.length > 0;
                 const id = history.record({
@@ -347,7 +348,7 @@ export function mountWorkbench({
         describeModules: () => activeSource.describeModules?.() || {},
         /** Switches one feature to a tier through its declaration. */
         applyModuleTier: (id, tierId, { backupReason = '' } = {}) => runGuardedWrite(async () => {
-            if (backupReason) backups?.ensureAutoBackup?.({ reason: backupReason });
+            if (backupReason) backups.ensureAutoBackup({ reason: backupReason });
             return (await activeSource.applyModuleTier?.(id, tierId)) ?? false;
         }, false),
         moduleAlerts: (id) => activeSource.moduleAlerts?.(id) || [],
@@ -969,7 +970,7 @@ export function mountWorkbench({
         for (const wsId of [...workspaceViews.keys()]) unmountWorkspace(wsId);
         for (const p of Object.values(corePages)) p.destroy?.();
         history.destroy?.();
-        backups?.destroy?.();
+        backups.destroy?.();
         win.destroy();
         onClose?.();
     }
